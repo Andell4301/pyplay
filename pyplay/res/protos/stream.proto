@@ -138,6 +138,22 @@ message FormattedText {
   string text = 2;
 }
 
+message ItemRequest {
+  message Info {
+    message Identifier {
+      string id = 1;
+    }
+
+    Identifier identifier = 1;
+  }
+
+  message ItemWrapper {
+    Info info = 1;
+  }
+
+  repeated ItemWrapper items = 2;
+}
+
 message ItemResponse {
   message Image {
     message Metadata {
@@ -819,6 +835,7 @@ message ItemResponse {
     DataDeletionWrapper data_deletion = 72;
     SigningInfo signing_info = 82;
     StringWrapper tagline = 36;
+    StringWrapper summary = 86;
     PlayGames play_games = 40;
     SignedIn signed_in = 55;
     CommunityVideos community_videos = 60;
@@ -1038,4 +1055,65 @@ message NestedTimestamp {
 message TimestampContainer {
   TimestampEntryWrapper entry_wrapper = 3;
   NestedTimestamp nested_timestamp = 6;
+}
+
+// getItems sends the device and locale in the X-PS-RH header. Preserve
+// explicit empty strings and zeroes in the embedded proto2 messages.
+message RequestHeader {
+  optional StringWrapper encoded_timestamps = 1;
+  optional LocalityWrapper locality = 11;
+  optional IntWrapper unknown = 12;
+  optional string empty = 14;
+  optional DeviceMeta device_meta = 20;
+  optional UserAgent user_agent = 21;
+  optional Uuid uuid = 27;
+}
+
+message LocalityWrapper {
+  optional string encoded_locality_proto = 1;
+}
+
+message IntWrapper {
+  optional uint32 integer = 1;
+}
+
+message DeviceMeta {
+  optional AndroidVersionMeta android = 1;
+  optional UnknownByte12 unknown1 = 2;
+  optional uint32 unknown2 = 3;
+}
+
+message AndroidVersionMeta {
+  optional uint32 android_sdk = 1;
+  optional string build_number = 2;
+  optional string android_version = 3;
+  optional uint64 unknown = 4;
+}
+
+message UnknownByte12 {
+  optional bytes bytes = 12;
+}
+
+message UserAgent {
+  optional string device_name = 1;
+  optional string device_hardware = 2;
+  optional string device_model_name = 3;
+  optional string finsky_version = 4;
+  optional string device_product_name = 5;
+  optional uint64 android_id = 6;
+  optional string build_fingerprint = 7;
+}
+
+message Uuid {
+  optional string uuid = 1;
+  optional uint32 unknown = 2;
+}
+
+message Locality {
+  optional uint32 unknown1 = 2;
+  optional uint32 unknown2 = 3;
+  optional string country_code = 4;
+  optional TimestampEntry region = 8;
+  optional TimestampEntry country = 9;
+  optional uint32 unknown3 = 11;
 }

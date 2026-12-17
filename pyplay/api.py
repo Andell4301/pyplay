@@ -7,6 +7,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import re
 import secrets
 from dataclasses import dataclass, fields
 from io import BytesIO
@@ -25,6 +26,7 @@ from pyplay.constants import (
     DEFAULT_ANDROID_VENDING_PACKAGE,
     DEFAULT_CALLER_SIG,
     DEFAULT_CLIENT_SIG,
+    DEFAULT_DFE_ITEM_FIELD_MASK,
     DEFAULT_DFE_PHENOTYPE,
     DEFAULT_DFE_TARGETS,
     LEGACY_USER_AGENT,
@@ -36,6 +38,7 @@ from pyplay.constants import (
     URL_DELIVERY,
     URL_DETAILS,
     URL_FDFE,
+    URL_GET_ITEMS,
     URL_LIBRARY,
     URL_MODIFY_LIBRARY,
     URL_PURCHASE,
@@ -72,7 +75,7 @@ from pyplay.playprotos.google_play import (
     TestingProgramRequest,
     UploadDeviceConfigRequest,
 )
-from pyplay.playprotos.stream import StreamResponse
+from pyplay.playprotos.stream import ItemRequest, ItemResponse, StreamResponse
 
 T = TypeVar("T", bound=Message)
 
@@ -292,6 +295,23 @@ class GooglePlayAPI:
             headers["X-DFE-MCCMNC"] = self.device.mcc_mnc
 
         return headers
+
+    def get_items_headers(self) -> dict[str, str]:
+        if not self.has_gsf_auth or not re.fullmatch(r"[0-9a-fA-F]{1,16}", self.auth_data.gsf_id):
+            msg = "getItems requires a hexadecimal GSF ID and an auth token. Try calling setup() first."
+            raise AuthExceptionError(msg)
+
+        # getItems uses Dalvik and BCP 47 language tags in both headers.
+        language = str(self.locale).replace("_", "-")
+        return {
+            "Authorization": f"Bearer {self.auth_data.auth_token}",
+            "User-Agent": self.device.dalvik_user_agent_string,
+            "Accept-Language": language,
+            "X-DFE-UserLanguages": language,
+            "X-PS-RH": self.device.generate_request_header(int(self.auth_data.gsf_id, 16)),
+            "X-DFE-Item-Field-Mask": DEFAULT_DFE_ITEM_FIELD_MASK,
+            "Content-Type": "application/x-protobuf",
+        }
 
     def get_auth_headers(self) -> dict[str, str]:
         headers = {"app": DEFAULT_ANDROID_VENDING_PACKAGE, "User-Agent": self.device.auth_user_agent_string}
@@ -516,6 +536,30 @@ class GooglePlayAPI:
         request = BulkDetailsRequest(doc_id=package_names).SerializeToString()
         resp = await self._play_request("POST", URL_BULK_DETAILS, headers=headers, content=request)
         return list(resp.payload.bulk_details_response.entry)
+
+    async def get_items(self, package_names: list[str]) -> list[ItemResponse.Item]:
+        """Fetch app metadata in the same format as stream items. Play can omit unknown packages."""
+        if not package_names:
+            return []
+
+        headers = self.get_items_headers()
+        request = ItemRequest()
+        for package_name in package_names:
+            request.items.add().info.identifier.id = package_name
+        response = await self._request("POST", URL_GET_ITEMS, headers=headers, content=request.SerializeToString())
+        items = _decode_response(ItemResponse, response, "POST", _safe_route(URL_GET_ITEMS)).item
+        # Play can silently serve device-only results when it rejects the account token.
+        if items and not any(item.metadata.regional_metadata.HasField("signed_in") for item in items):
+            msg = "Play did not accept the account token for getItems"
+            raise AuthExceptionError(msg)
+        return list(items)
+
+    @staticmethod
+    def get_item_developer_name(item: ItemResponse.Item) -> str | None:
+        """Read the listing name from a getItems or stream item, preferring it over the merchant."""
+        metadata = item.metadata.generic_metadata
+        names = (metadata.developer_tag.name, metadata.developer_name.data, metadata.developer_info.metadata.name)
+        return next((name for name in names if name.strip()), None)
 
     async def get_dev_stream(self, dev_id: str) -> ListResponse:
         headers = self.get_default_headers()

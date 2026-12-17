@@ -1,11 +1,14 @@
-# SPDX-FileCopyrightText: 2020-2025 Aurora OSS
+# SPDX-FileCopyrightText: 2020-2026 Aurora OSS
 # SPDX-FileCopyrightText: 2023 The Calyx Institute
 # SPDX-License-Identifier: GPL-3.0-or-later
 from __future__ import annotations
 
+import base64
+import gzip
 import time
 from configparser import ConfigParser
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
 from pyplay.constants import DEVICES_PATH
 from pyplay.exceptions import DeviceNotFoundError
@@ -16,9 +19,32 @@ from pyplay.playprotos.google_play import (
     DeviceConfigurationProto,
     DeviceFeature,
 )
+from pyplay.playprotos.stream import (
+    AndroidVersionMeta,
+    DeviceMeta,
+    IntWrapper,
+    Locality,
+    LocalityWrapper,
+    NestedTimestamp,
+    RequestHeader,
+    StringWrapper,
+    Timestamp,
+    TimestampContainer,
+    TimestampEntry,
+    TimestampWrapper,
+    UnknownByte12,
+    UserAgent,
+    Uuid,
+)
 
 if TYPE_CHECKING:
     from babel import Locale
+    from google.protobuf.message import Message
+
+
+def _encode_header_message(message: Message) -> str:
+    compressed = gzip.compress(message.SerializeToString(), mtime=0)
+    return base64.urlsafe_b64encode(compressed).rstrip(b"=").decode("ascii")
 
 
 def list_devices() -> list[str]:
@@ -73,6 +99,13 @@ class Device:
         build_id = self.properties.get("Build.ID", "")
         return f"GoogleAuth/1.4 ({device} {build_id})"
 
+    @property
+    def dalvik_user_agent_string(self) -> str:
+        brand = self.properties.get("Build.BRAND", "")
+        model = self.properties.get("Build.MODEL", "")
+        build_id = self.properties.get("Build.ID", "")
+        return f"Dalvik/2.1.0 (Linux; U; Android {self.sdk_version}; {brand} {model} Build/{build_id})"
+
     def _get_list_from_property(self, property_name: str) -> list[str]:
         return [item.strip() for item in self.properties.get(property_name, "").split(",") if item.strip()]
 
@@ -93,6 +126,42 @@ class Device:
         ]
         version_str = self.properties.get("Vending.versionString")
         return f"Android-Finsky/{version_str} ({','.join(params)})"
+
+    def generate_request_header(self, android_id: int) -> str:
+        """Encode a fresh X-PS-RH header for this device and Android ID."""
+        seconds, millis = divmod(time.time_ns() // 1_000_000, 1000)
+        timestamp = Timestamp(seconds=seconds, nanos=millis * 1_000_000)
+        timestamps = TimestampContainer(
+            nested_timestamp=NestedTimestamp(wrapper=TimestampWrapper(timestamp=timestamp), timestamp=timestamp)
+        )
+        country = TimestampEntry(entry=self.locale.territory or "", timestamp=timestamp)
+        locality = Locality(unknown1=1, unknown2=2, country_code="", region=country, country=country, unknown3=0)
+
+        android = AndroidVersionMeta(
+            android_sdk=self.sdk_version or 34,
+            build_number=self.properties.get("Build.ID", ""),
+            android_version=self.properties.get("Build.VERSION.RELEASE", ""),
+            unknown=self.properties.getint("Vending.versionCode", 0) or 82_201_710,
+        )
+        user_agent = UserAgent(
+            device_name=self.properties.get("Build.DEVICE", ""),
+            device_hardware=self.properties.get("Build.HARDWARE", ""),
+            device_model_name=self.properties.get("Build.MODEL", ""),
+            finsky_version=f"Finsky/{self.properties.get('Vending.versionString', '')}",
+            device_product_name=self.properties.get("Build.PRODUCT", ""),
+            android_id=android_id,
+            build_fingerprint=self.properties.get("Build.FINGERPRINT", ""),
+        )
+        header = RequestHeader(
+            encoded_timestamps=StringWrapper(data=_encode_header_message(timestamps)),
+            locality=LocalityWrapper(encoded_locality_proto=_encode_header_message(locality)),
+            unknown=IntWrapper(integer=5),
+            empty="",
+            device_meta=DeviceMeta(android=android, unknown1=UnknownByte12(), unknown2=1),
+            user_agent=user_agent,
+            uuid=Uuid(uuid=str(uuid4()), unknown=2),
+        )
+        return _encode_header_message(header)
 
     @property
     def device_configuration(self) -> DeviceConfigurationProto:
@@ -194,7 +263,10 @@ class Device:
             msg = f"Device '{self.codename}' is missing required fields: {missing}"
             raise ValueError(msg)
 
-        if "Vending.versionString" not in self.properties:
+        # Java properties files can escape colons, which ConfigParser leaves intact.
+        self.properties["Build.FINGERPRINT"] = self.properties["Build.FINGERPRINT"].replace(r"\:", ":")
+
+        if not self.properties.get("Vending.versionString"):
             version = self.properties["Vending.version"]
             if len(version) > 6:  # noqa: PLR2004
                 version_string = list(version[2:6])

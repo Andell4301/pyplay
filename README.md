@@ -27,6 +27,17 @@ async def main():
         await api.download_app("package_name", output_dir=Path("."))
 ```
 
+After `setup()`, use `get_items` to fetch one or more packages in a single request. Play can omit packages, so match results by package name.
+
+```py
+for item in await api.get_items(["com.android.chrome", "org.mozilla.firefox"]):
+    metadata = item.metadata
+    print(metadata.package_name.data, api.get_item_developer_name(item))
+    print(metadata.generic_metadata.summary.data)
+```
+
+The same item type appears in `StreamResponse.item`. The developer helper prefers the name on the listing because the raw `developer_name` field can identify the merchant. Use `get_app_details_by_package_name` and `get_bulk_app_details_by_package_names` for the original details responses.
+
 For streams that return items and a node tree, use `await api.get_stream_tree_response("getHomeStream?c=3")`. The returned `StreamResponse` has `item` and `tree` fields. The same method accepts child URLs and page URLs with a `ptkn` cursor.
 
 Delivery methods accept `installed_derived_apk_id`, `installed_frosting_id`, and `patch_formats` alongside a positive `installed_version_code`. The single `patch_format` argument is also supported. Downloading or applying a binary patch is the caller's responsibility.

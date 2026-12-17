@@ -174,6 +174,27 @@ class FormattedText(_message.Message):
     text: str
     def __init__(self, text: _Optional[str] = ...) -> None: ...
 
+class ItemRequest(_message.Message):
+    __slots__ = ("items",)
+    class Info(_message.Message):
+        __slots__ = ("identifier",)
+        class Identifier(_message.Message):
+            __slots__ = ("id",)
+            ID_FIELD_NUMBER: _ClassVar[int]
+            id: str
+            def __init__(self, id: _Optional[str] = ...) -> None: ...
+        IDENTIFIER_FIELD_NUMBER: _ClassVar[int]
+        identifier: ItemRequest.Info.Identifier
+        def __init__(self, identifier: _Optional[_Union[ItemRequest.Info.Identifier, _Mapping]] = ...) -> None: ...
+    class ItemWrapper(_message.Message):
+        __slots__ = ("info",)
+        INFO_FIELD_NUMBER: _ClassVar[int]
+        info: ItemRequest.Info
+        def __init__(self, info: _Optional[_Union[ItemRequest.Info, _Mapping]] = ...) -> None: ...
+    ITEMS_FIELD_NUMBER: _ClassVar[int]
+    items: _containers.RepeatedCompositeFieldContainer[ItemRequest.ItemWrapper]
+    def __init__(self, items: _Optional[_Iterable[_Union[ItemRequest.ItemWrapper, _Mapping]]] = ...) -> None: ...
+
 class ItemResponse(_message.Message):
     __slots__ = ("item",)
     class Image(_message.Message):
@@ -763,7 +784,7 @@ class ItemResponse(_message.Message):
         family_library: ItemResponse.RegionalMetadata.FamilyLibrary
         def __init__(self, app_name: _Optional[_Union[StringWrapper, _Mapping]] = ..., icon: _Optional[_Union[ItemResponse.Image, _Mapping]] = ..., rating: _Optional[_Union[ItemResponse.Rating, _Mapping]] = ..., description: _Optional[_Union[StringWrapper, _Mapping]] = ..., share: _Optional[_Union[ItemResponse.Share, _Mapping]] = ..., price: _Optional[_Union[ItemResponse.Price, _Mapping]] = ..., review_questions_url: _Optional[_Union[UrlWrapper, _Mapping]] = ..., family_badge: _Optional[_Union[ItemResponse.FamilyBadge, _Mapping]] = ..., featured_reviews: _Optional[_Union[ItemResponse.FeaturedReviews, _Mapping]] = ..., review_tips: _Optional[_Union[ItemResponse.ReviewTips, _Mapping]] = ..., review_url: _Optional[_Union[UrlWrapper, _Mapping]] = ..., popup_url: _Optional[_Union[UrlWrapper, _Mapping]] = ..., details_stream_url: _Optional[_Union[UrlWrapper, _Mapping]] = ..., post_acquire_detail_stream_url: _Optional[_Union[UrlWrapper, _Mapping]] = ..., content_rating: _Optional[_Union[ItemResponse.ContentRating, _Mapping]] = ..., tax_declaration: _Optional[_Union[StringWrapper, _Mapping]] = ..., signed_in: _Optional[_Union[ItemResponse.SignedIn, _Mapping]] = ..., regional_availability: _Optional[_Union[ItemResponse.RegionalMetadata.RegionalAvailability, _Mapping]] = ..., banner_image: _Optional[_Union[ItemResponse.Image, _Mapping]] = ..., category: _Optional[_Union[ItemResponse.Category, _Mapping]] = ..., availability: _Optional[_Union[ItemResponse.RegionalMetadata.Availability, _Mapping]] = ..., teacher_approval: _Optional[_Union[ItemResponse.RegionalMetadata.TeacherApprovalInfo, _Mapping]] = ..., family_library: _Optional[_Union[ItemResponse.RegionalMetadata.FamilyLibrary, _Mapping]] = ...) -> None: ...
     class GenericMetadata(_message.Message):
-        __slots__ = ("package_name", "version_info", "promotional_description", "data_safety_summary", "data_safety", "features", "other_form_factors", "privacy_policy", "downloads", "update_info", "images", "trailer", "developer_tag", "developer_info", "live_ops_stream", "comparable_item", "editors_choice", "permission_wrapper", "apk_metadata_wrapper", "contains_ads", "category", "in_app_purchases", "certificate_wrapper", "launch_info", "top_chart", "tag", "developer_name", "apk_metadata_wrapper_alt", "header_image_alt", "app_launch", "testing_program", "dependencies", "compatibility", "data_deletion", "signing_info", "tagline", "play_games", "signed_in", "community_videos", "signed_in_flags")
+        __slots__ = ("package_name", "version_info", "promotional_description", "data_safety_summary", "data_safety", "features", "other_form_factors", "privacy_policy", "downloads", "update_info", "images", "trailer", "developer_tag", "developer_info", "live_ops_stream", "comparable_item", "editors_choice", "permission_wrapper", "apk_metadata_wrapper", "contains_ads", "category", "in_app_purchases", "certificate_wrapper", "launch_info", "top_chart", "tag", "developer_name", "apk_metadata_wrapper_alt", "header_image_alt", "app_launch", "testing_program", "dependencies", "compatibility", "data_deletion", "signing_info", "tagline", "summary", "play_games", "signed_in", "community_videos", "signed_in_flags")
         class Trailer(_message.Message):
             __slots__ = ("video", "clip")
             class Video(_message.Message):
@@ -1105,6 +1126,7 @@ class ItemResponse(_message.Message):
         DATA_DELETION_FIELD_NUMBER: _ClassVar[int]
         SIGNING_INFO_FIELD_NUMBER: _ClassVar[int]
         TAGLINE_FIELD_NUMBER: _ClassVar[int]
+        SUMMARY_FIELD_NUMBER: _ClassVar[int]
         PLAY_GAMES_FIELD_NUMBER: _ClassVar[int]
         SIGNED_IN_FIELD_NUMBER: _ClassVar[int]
         COMMUNITY_VIDEOS_FIELD_NUMBER: _ClassVar[int]
@@ -1145,11 +1167,12 @@ class ItemResponse(_message.Message):
         data_deletion: ItemResponse.GenericMetadata.DataDeletionWrapper
         signing_info: ItemResponse.GenericMetadata.SigningInfo
         tagline: StringWrapper
+        summary: StringWrapper
         play_games: ItemResponse.GenericMetadata.PlayGames
         signed_in: ItemResponse.SignedIn
         community_videos: ItemResponse.GenericMetadata.CommunityVideos
         signed_in_flags: ItemResponse.SignedIn
-        def __init__(self, package_name: _Optional[_Union[StringWrapper, _Mapping]] = ..., version_info: _Optional[_Union[ItemResponse.GenericMetadata.VersionInfo, _Mapping]] = ..., promotional_description: _Optional[_Union[StringWrapper, _Mapping]] = ..., data_safety_summary: _Optional[_Union[ItemResponse.DataSafetySummary, _Mapping]] = ..., data_safety: _Optional[_Union[ItemResponse.DataSafety, _Mapping]] = ..., features: _Optional[_Union[ItemResponse.AppFeatures, _Mapping]] = ..., other_form_factors: _Optional[_Union[ItemResponse.OtherFormFactors, _Mapping]] = ..., privacy_policy: _Optional[_Union[ItemResponse.PrivacyPolicy, _Mapping]] = ..., downloads: _Optional[_Union[ItemResponse.GenericMetadata.Downloads, _Mapping]] = ..., update_info: _Optional[_Union[ItemResponse.GenericMetadata.UpdateInfo, _Mapping]] = ..., images: _Optional[_Union[ItemResponse.Image, _Mapping]] = ..., trailer: _Optional[_Union[ItemResponse.GenericMetadata.Trailer, _Mapping]] = ..., developer_tag: _Optional[_Union[Tag, _Mapping]] = ..., developer_info: _Optional[_Union[ItemResponse.DeveloperInfo, _Mapping]] = ..., live_ops_stream: _Optional[_Union[UrlWrapper, _Mapping]] = ..., comparable_item: _Optional[_Union[ItemResponse.SubItem, _Mapping]] = ..., editors_choice: _Optional[_Union[ItemResponse.GenericMetadata.EditorsChoice, _Mapping]] = ..., permission_wrapper: _Optional[_Union[ItemResponse.GenericMetadata.PermissionWrapper, _Mapping]] = ..., apk_metadata_wrapper: _Optional[_Union[ItemResponse.ApkMetadataWrapper, _Mapping]] = ..., contains_ads: _Optional[_Union[ItemResponse.GenericMetadata.ContainsAds, _Mapping]] = ..., category: _Optional[_Union[Tag, _Mapping]] = ..., in_app_purchases: _Optional[_Union[ItemResponse.GenericMetadata.InAppPurchases, _Mapping]] = ..., certificate_wrapper: _Optional[_Union[ItemResponse.CertificateWrapper, _Mapping]] = ..., launch_info: _Optional[_Union[ItemResponse.GenericMetadata.LaunchInfo, _Mapping]] = ..., top_chart: _Optional[_Union[ItemResponse.GenericMetadata.TopChartInfo, _Mapping]] = ..., tag: _Optional[_Union[TagWrapper, _Mapping]] = ..., developer_name: _Optional[_Union[StringWrapper, _Mapping]] = ..., apk_metadata_wrapper_alt: _Optional[_Union[ItemResponse.ApkMetadataWrapper, _Mapping]] = ..., header_image_alt: _Optional[_Union[ItemResponse.Image, _Mapping]] = ..., app_launch: _Optional[_Union[ItemResponse.GenericMetadata.AppLaunch, _Mapping]] = ..., testing_program: _Optional[_Union[ItemResponse.GenericMetadata.TestingProgram, _Mapping]] = ..., dependencies: _Optional[_Union[ItemResponse.GenericMetadata.Dependencies, _Mapping]] = ..., compatibility: _Optional[_Union[ItemResponse.GenericMetadata.Compatibility, _Mapping]] = ..., data_deletion: _Optional[_Union[ItemResponse.GenericMetadata.DataDeletionWrapper, _Mapping]] = ..., signing_info: _Optional[_Union[ItemResponse.GenericMetadata.SigningInfo, _Mapping]] = ..., tagline: _Optional[_Union[StringWrapper, _Mapping]] = ..., play_games: _Optional[_Union[ItemResponse.GenericMetadata.PlayGames, _Mapping]] = ..., signed_in: _Optional[_Union[ItemResponse.SignedIn, _Mapping]] = ..., community_videos: _Optional[_Union[ItemResponse.GenericMetadata.CommunityVideos, _Mapping]] = ..., signed_in_flags: _Optional[_Union[ItemResponse.SignedIn, _Mapping]] = ...) -> None: ...
+        def __init__(self, package_name: _Optional[_Union[StringWrapper, _Mapping]] = ..., version_info: _Optional[_Union[ItemResponse.GenericMetadata.VersionInfo, _Mapping]] = ..., promotional_description: _Optional[_Union[StringWrapper, _Mapping]] = ..., data_safety_summary: _Optional[_Union[ItemResponse.DataSafetySummary, _Mapping]] = ..., data_safety: _Optional[_Union[ItemResponse.DataSafety, _Mapping]] = ..., features: _Optional[_Union[ItemResponse.AppFeatures, _Mapping]] = ..., other_form_factors: _Optional[_Union[ItemResponse.OtherFormFactors, _Mapping]] = ..., privacy_policy: _Optional[_Union[ItemResponse.PrivacyPolicy, _Mapping]] = ..., downloads: _Optional[_Union[ItemResponse.GenericMetadata.Downloads, _Mapping]] = ..., update_info: _Optional[_Union[ItemResponse.GenericMetadata.UpdateInfo, _Mapping]] = ..., images: _Optional[_Union[ItemResponse.Image, _Mapping]] = ..., trailer: _Optional[_Union[ItemResponse.GenericMetadata.Trailer, _Mapping]] = ..., developer_tag: _Optional[_Union[Tag, _Mapping]] = ..., developer_info: _Optional[_Union[ItemResponse.DeveloperInfo, _Mapping]] = ..., live_ops_stream: _Optional[_Union[UrlWrapper, _Mapping]] = ..., comparable_item: _Optional[_Union[ItemResponse.SubItem, _Mapping]] = ..., editors_choice: _Optional[_Union[ItemResponse.GenericMetadata.EditorsChoice, _Mapping]] = ..., permission_wrapper: _Optional[_Union[ItemResponse.GenericMetadata.PermissionWrapper, _Mapping]] = ..., apk_metadata_wrapper: _Optional[_Union[ItemResponse.ApkMetadataWrapper, _Mapping]] = ..., contains_ads: _Optional[_Union[ItemResponse.GenericMetadata.ContainsAds, _Mapping]] = ..., category: _Optional[_Union[Tag, _Mapping]] = ..., in_app_purchases: _Optional[_Union[ItemResponse.GenericMetadata.InAppPurchases, _Mapping]] = ..., certificate_wrapper: _Optional[_Union[ItemResponse.CertificateWrapper, _Mapping]] = ..., launch_info: _Optional[_Union[ItemResponse.GenericMetadata.LaunchInfo, _Mapping]] = ..., top_chart: _Optional[_Union[ItemResponse.GenericMetadata.TopChartInfo, _Mapping]] = ..., tag: _Optional[_Union[TagWrapper, _Mapping]] = ..., developer_name: _Optional[_Union[StringWrapper, _Mapping]] = ..., apk_metadata_wrapper_alt: _Optional[_Union[ItemResponse.ApkMetadataWrapper, _Mapping]] = ..., header_image_alt: _Optional[_Union[ItemResponse.Image, _Mapping]] = ..., app_launch: _Optional[_Union[ItemResponse.GenericMetadata.AppLaunch, _Mapping]] = ..., testing_program: _Optional[_Union[ItemResponse.GenericMetadata.TestingProgram, _Mapping]] = ..., dependencies: _Optional[_Union[ItemResponse.GenericMetadata.Dependencies, _Mapping]] = ..., compatibility: _Optional[_Union[ItemResponse.GenericMetadata.Compatibility, _Mapping]] = ..., data_deletion: _Optional[_Union[ItemResponse.GenericMetadata.DataDeletionWrapper, _Mapping]] = ..., signing_info: _Optional[_Union[ItemResponse.GenericMetadata.SigningInfo, _Mapping]] = ..., tagline: _Optional[_Union[StringWrapper, _Mapping]] = ..., summary: _Optional[_Union[StringWrapper, _Mapping]] = ..., play_games: _Optional[_Union[ItemResponse.GenericMetadata.PlayGames, _Mapping]] = ..., signed_in: _Optional[_Union[ItemResponse.SignedIn, _Mapping]] = ..., community_videos: _Optional[_Union[ItemResponse.GenericMetadata.CommunityVideos, _Mapping]] = ..., signed_in_flags: _Optional[_Union[ItemResponse.SignedIn, _Mapping]] = ...) -> None: ...
     class ApkMetadataWrapper(_message.Message):
         __slots__ = ("metadata", "main_obb", "patch_obb", "total_size", "badge_logs")
         class PatchInfo(_message.Message):
@@ -1483,3 +1506,103 @@ class TimestampContainer(_message.Message):
     entry_wrapper: TimestampEntryWrapper
     nested_timestamp: NestedTimestamp
     def __init__(self, entry_wrapper: _Optional[_Union[TimestampEntryWrapper, _Mapping]] = ..., nested_timestamp: _Optional[_Union[NestedTimestamp, _Mapping]] = ...) -> None: ...
+
+class RequestHeader(_message.Message):
+    __slots__ = ("encoded_timestamps", "locality", "unknown", "empty", "device_meta", "user_agent", "uuid")
+    ENCODED_TIMESTAMPS_FIELD_NUMBER: _ClassVar[int]
+    LOCALITY_FIELD_NUMBER: _ClassVar[int]
+    UNKNOWN_FIELD_NUMBER: _ClassVar[int]
+    EMPTY_FIELD_NUMBER: _ClassVar[int]
+    DEVICE_META_FIELD_NUMBER: _ClassVar[int]
+    USER_AGENT_FIELD_NUMBER: _ClassVar[int]
+    UUID_FIELD_NUMBER: _ClassVar[int]
+    encoded_timestamps: StringWrapper
+    locality: LocalityWrapper
+    unknown: IntWrapper
+    empty: str
+    device_meta: DeviceMeta
+    user_agent: UserAgent
+    uuid: Uuid
+    def __init__(self, encoded_timestamps: _Optional[_Union[StringWrapper, _Mapping]] = ..., locality: _Optional[_Union[LocalityWrapper, _Mapping]] = ..., unknown: _Optional[_Union[IntWrapper, _Mapping]] = ..., empty: _Optional[str] = ..., device_meta: _Optional[_Union[DeviceMeta, _Mapping]] = ..., user_agent: _Optional[_Union[UserAgent, _Mapping]] = ..., uuid: _Optional[_Union[Uuid, _Mapping]] = ...) -> None: ...
+
+class LocalityWrapper(_message.Message):
+    __slots__ = ("encoded_locality_proto",)
+    ENCODED_LOCALITY_PROTO_FIELD_NUMBER: _ClassVar[int]
+    encoded_locality_proto: str
+    def __init__(self, encoded_locality_proto: _Optional[str] = ...) -> None: ...
+
+class IntWrapper(_message.Message):
+    __slots__ = ("integer",)
+    INTEGER_FIELD_NUMBER: _ClassVar[int]
+    integer: int
+    def __init__(self, integer: _Optional[int] = ...) -> None: ...
+
+class DeviceMeta(_message.Message):
+    __slots__ = ("android", "unknown1", "unknown2")
+    ANDROID_FIELD_NUMBER: _ClassVar[int]
+    UNKNOWN1_FIELD_NUMBER: _ClassVar[int]
+    UNKNOWN2_FIELD_NUMBER: _ClassVar[int]
+    android: AndroidVersionMeta
+    unknown1: UnknownByte12
+    unknown2: int
+    def __init__(self, android: _Optional[_Union[AndroidVersionMeta, _Mapping]] = ..., unknown1: _Optional[_Union[UnknownByte12, _Mapping]] = ..., unknown2: _Optional[int] = ...) -> None: ...
+
+class AndroidVersionMeta(_message.Message):
+    __slots__ = ("android_sdk", "build_number", "android_version", "unknown")
+    ANDROID_SDK_FIELD_NUMBER: _ClassVar[int]
+    BUILD_NUMBER_FIELD_NUMBER: _ClassVar[int]
+    ANDROID_VERSION_FIELD_NUMBER: _ClassVar[int]
+    UNKNOWN_FIELD_NUMBER: _ClassVar[int]
+    android_sdk: int
+    build_number: str
+    android_version: str
+    unknown: int
+    def __init__(self, android_sdk: _Optional[int] = ..., build_number: _Optional[str] = ..., android_version: _Optional[str] = ..., unknown: _Optional[int] = ...) -> None: ...
+
+class UnknownByte12(_message.Message):
+    __slots__ = ("bytes",)
+    BYTES_FIELD_NUMBER: _ClassVar[int]
+    bytes: bytes
+    def __init__(self, bytes: _Optional[bytes] = ...) -> None: ...
+
+class UserAgent(_message.Message):
+    __slots__ = ("device_name", "device_hardware", "device_model_name", "finsky_version", "device_product_name", "android_id", "build_fingerprint")
+    DEVICE_NAME_FIELD_NUMBER: _ClassVar[int]
+    DEVICE_HARDWARE_FIELD_NUMBER: _ClassVar[int]
+    DEVICE_MODEL_NAME_FIELD_NUMBER: _ClassVar[int]
+    FINSKY_VERSION_FIELD_NUMBER: _ClassVar[int]
+    DEVICE_PRODUCT_NAME_FIELD_NUMBER: _ClassVar[int]
+    ANDROID_ID_FIELD_NUMBER: _ClassVar[int]
+    BUILD_FINGERPRINT_FIELD_NUMBER: _ClassVar[int]
+    device_name: str
+    device_hardware: str
+    device_model_name: str
+    finsky_version: str
+    device_product_name: str
+    android_id: int
+    build_fingerprint: str
+    def __init__(self, device_name: _Optional[str] = ..., device_hardware: _Optional[str] = ..., device_model_name: _Optional[str] = ..., finsky_version: _Optional[str] = ..., device_product_name: _Optional[str] = ..., android_id: _Optional[int] = ..., build_fingerprint: _Optional[str] = ...) -> None: ...
+
+class Uuid(_message.Message):
+    __slots__ = ("uuid", "unknown")
+    UUID_FIELD_NUMBER: _ClassVar[int]
+    UNKNOWN_FIELD_NUMBER: _ClassVar[int]
+    uuid: str
+    unknown: int
+    def __init__(self, uuid: _Optional[str] = ..., unknown: _Optional[int] = ...) -> None: ...
+
+class Locality(_message.Message):
+    __slots__ = ("unknown1", "unknown2", "country_code", "region", "country", "unknown3")
+    UNKNOWN1_FIELD_NUMBER: _ClassVar[int]
+    UNKNOWN2_FIELD_NUMBER: _ClassVar[int]
+    COUNTRY_CODE_FIELD_NUMBER: _ClassVar[int]
+    REGION_FIELD_NUMBER: _ClassVar[int]
+    COUNTRY_FIELD_NUMBER: _ClassVar[int]
+    UNKNOWN3_FIELD_NUMBER: _ClassVar[int]
+    unknown1: int
+    unknown2: int
+    country_code: str
+    region: TimestampEntry
+    country: TimestampEntry
+    unknown3: int
+    def __init__(self, unknown1: _Optional[int] = ..., unknown2: _Optional[int] = ..., country_code: _Optional[str] = ..., region: _Optional[_Union[TimestampEntry, _Mapping]] = ..., country: _Optional[_Union[TimestampEntry, _Mapping]] = ..., unknown3: _Optional[int] = ...) -> None: ...

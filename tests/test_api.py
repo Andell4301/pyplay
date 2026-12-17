@@ -10,10 +10,10 @@ from zipfile import ZipFile
 
 import httpx
 
-from pyplay import AuthData, EmptyDownloadsError, GooglePlayAPI
+from pyplay import AuthData, AuthExceptionError, EmptyDownloadsError, GooglePlayAPI, ProtobufResponseError
 from pyplay.constants import CategoryType, MyAppsClusterType, PatchFormat, PlayFileType, StreamType, TokenService
 from pyplay.playprotos.google_play import AndroidCheckinResponse, DeliveryResponse, DetailsResponse, ResponseWrapper
-from pyplay.playprotos.stream import StreamResponse
+from pyplay.playprotos.stream import ItemRequest, ItemResponse, StreamResponse
 
 
 class APIRequestTests(unittest.IsolatedAsyncioTestCase):
@@ -30,6 +30,69 @@ class APIRequestTests(unittest.IsolatedAsyncioTestCase):
 
         self.api.client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
         self.addAsyncCleanup(self.api.client.aclose)
+
+    async def test_get_items_batches_packages_and_reads_the_signed_in_response(self) -> None:
+        self.api.auth_data.gsf_id = "fedcba9876543210"
+        # Encoded with Aurora's Item.proto. signed_in is present but empty, summary is field 86.
+        self.body = b"\x5a\x1f\x12\x1d\n\r\n\x0bcom.example\x12\x03\xd2\x01\x00\x1a\x07\xb2\x05\x04\n\x02Hi"
+        packages = ["com.example", "org.app"]
+        items = await self.api.get_items(packages)
+        self.assertEqual(len(self.requests), 1)
+        request = self.requests[0]
+        self.assertEqual(request.method, "POST")
+        self.assertEqual(str(request.url), "https://play.googleapis.com/fdfe/getItems")
+        self.assertEqual(request.headers["Content-Type"], "application/x-protobuf")
+        self.assertEqual(request.headers["Authorization"], "Bearer test-auth")
+        self.assertTrue(request.headers["User-Agent"].startswith("Dalvik/2.1.0"))
+        self.assertEqual(request.headers["X-DFE-UserLanguages"], "en-US")
+        self.assertEqual(request.headers["Accept-Language"], "en-US")
+        self.assertNotIn("X-DFE-Device-Id", request.headers)
+        self.assertTrue(request.headers["X-PS-RH"])
+        self.assertEqual(request.headers["X-DFE-Item-Field-Mask"], "GgbG3y7+RwMiDx7/0f81v4H9XbtenZKCEQ")
+        body = ItemRequest.FromString(request.content)
+        self.assertEqual([entry.info.identifier.id for entry in body.items], packages)
+        self.assertEqual([item.metadata.package_name.data for item in items], ["com.example"])
+        self.assertEqual(items[0].metadata.generic_metadata.summary.data, "Hi")
+
+    async def test_get_items_handles_empty_requests_and_missing_packages(self) -> None:
+        self.assertEqual(await self.api.get_items([]), [])
+        self.assertFalse(self.requests)
+        self.api.auth_data.gsf_id = "ab12"
+        self.assertEqual(await self.api.get_items(["unknown.app"]), [])
+
+    async def test_get_items_rejects_device_only_results_and_malformed_responses(self) -> None:
+        self.api.auth_data.gsf_id = "ab12"
+        response = ItemResponse()
+        response.item.add().metadata.package_name.data = "com.example"
+        self.body = response.SerializeToString()
+        with self.assertRaises(AuthExceptionError):
+            await self.api.get_items(["com.example"])
+        self.body = b"\xff"
+        with self.assertRaisesRegex(ProtobufResponseError, "POST /fdfe/getItems"):
+            await self.api.get_items(["com.example"])
+
+    async def test_get_items_rejects_invalid_credentials_before_sending(self) -> None:
+        for gsf_id, token in [("test-device", "token"), ("10000000000000000", "token"), ("ab12", "")]:
+            self.api.auth_data.gsf_id = gsf_id
+            self.api.auth_data.auth_token = token
+            with self.assertRaises(AuthExceptionError) as caught:
+                await self.api.get_items(["com.example"])
+            self.assertNotIn(gsf_id, str(caught.exception))
+        self.assertFalse(self.requests)
+
+    def test_item_developer_name_prefers_the_listing_over_the_merchant(self) -> None:
+        item = StreamResponse().item.add()
+        self.assertIsNone(self.api.get_item_developer_name(item))
+        metadata = item.metadata.generic_metadata
+        metadata.developer_tag.name = "Mojang"
+        metadata.developer_name.data = "Google Commerce Ltd"
+        metadata.developer_info.metadata.name = "Microsoft Corporation"
+        self.assertEqual(self.api.get_item_developer_name(item), "Mojang")
+        self.assertEqual(metadata.developer_name.data, "Google Commerce Ltd")
+        metadata.developer_tag.name = " "
+        self.assertEqual(self.api.get_item_developer_name(item), "Google Commerce Ltd")
+        metadata.ClearField("developer_name")
+        self.assertEqual(self.api.get_item_developer_name(item), "Microsoft Corporation")
 
     async def test_list_streams_read_prefetched_payloads(self) -> None:
         response = ResponseWrapper()
