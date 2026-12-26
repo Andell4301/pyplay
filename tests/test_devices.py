@@ -87,6 +87,13 @@ class DeviceTests(unittest.TestCase):
         self.assertEqual(header.device_meta.android.android_sdk, 34)
         self.assertEqual(header.device_meta.android.unknown, 123456)
 
+    def test_pixel_watch_profiles_advertise_wear_os(self) -> None:
+        for profile, sdk in [("google_pixel_watch_2", 37), ("google_pixel_watch_2_android_13", 33)]:
+            with self.subTest(profile=profile):
+                device = Device(profile, Locale.parse("en_US"))
+                self.assertEqual(device.sdk_version, sdk)
+                self.assertIn("android.hardware.type.watch", device.device_configuration.system_available_feature)
+
     def test_googlebook_profiles_load_with_unescaped_fingerprints(self) -> None:
         profiles = {
             "acer_googlebook_14_moonstone": "moonstone",

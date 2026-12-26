@@ -138,7 +138,27 @@ message FormattedText {
   string text = 2;
 }
 
+// With a version and derived APK ID, Play can return ApkInfo.patch sizes for this install.
+message InstalledApp {
+  int32 version_code = 1;
+  repeated string splits = 2;
+  int32 derived_apk_id = 3;
+  int64 frosting_id = 4;
+}
+
 message ItemRequest {
+  message Item {
+    message ItemContainer {
+      message AppContainer {
+        InstalledApp app = 1;
+      }
+
+      AppContainer app_container = 1;
+    }
+
+    ItemContainer item_container = 1;
+  }
+
   message Info {
     message Identifier {
       string id = 1;
@@ -149,6 +169,7 @@ message ItemRequest {
 
   message ItemWrapper {
     Info info = 1;
+    Item item = 2;
   }
 
   repeated ItemWrapper items = 2;

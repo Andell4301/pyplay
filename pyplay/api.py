@@ -4,14 +4,19 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import logging
 import re
 import secrets
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, fields
+from http import HTTPStatus
 from io import BytesIO
 from itertools import count
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from time import perf_counter
 from typing import TYPE_CHECKING, Any, Literal, Self, TypeVar
 from zipfile import ZipFile
@@ -64,6 +69,7 @@ from pyplay.constants import (
     TokenService,
 )
 from pyplay.device import Device
+from pyplay.download import PlayFile, delivery_files, has_patch
 from pyplay.exceptions import AuthExceptionError, EmptyDownloadsError, ProtobufResponseError, PurchaseError
 from pyplay.playprotos.acquire_app import AcquireRequest, AcquireResponseWrapper
 from pyplay.playprotos.google_play import (
@@ -81,8 +87,7 @@ T = TypeVar("T", bound=Message)
 
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
-    from pathlib import Path
+    from collections.abc import AsyncGenerator, Mapping, Sequence
     from types import TracebackType
 
     from pyplay.constants import CategoryType, MyAppsClusterType
@@ -102,6 +107,7 @@ if TYPE_CHECKING:
         UploadDeviceConfigResponse,
         UserProfile,
     )
+    from pyplay.playprotos.stream import InstalledApp
 
 
 logger = logging.getLogger(__name__)
@@ -114,6 +120,23 @@ def _token_preview(value: str) -> str:
     if len(value) < _TOKEN_PREVIEW_MIN_CHARS or not all("!" <= char <= "~" for char in value):
         return "<redacted>"
     return f"{value[:_TOKEN_PREVIEW_EDGE_CHARS]}…{value[-_TOKEN_PREVIEW_EDGE_CHARS:]}"
+
+
+def _parse_gsf_id(gsf_id: object) -> int | None:
+    if isinstance(gsf_id, str) and re.fullmatch(r"[0-9a-fA-F]{1,16}", gsf_id):
+        return int(gsf_id, 16)
+    return None
+
+
+def _validate_device_identity(gsf_id: str, security_token: object) -> int:
+    android_id = _parse_gsf_id(gsf_id)
+    if not android_id:
+        msg = "Device identity requires a nonzero hexadecimal GSF ID."
+        raise AuthExceptionError(msg)
+    if not isinstance(security_token, int) or isinstance(security_token, bool) or not 0 <= security_token < (1 << 64):
+        msg = "Device identity requires an unsigned 64-bit security token."
+        raise AuthExceptionError(msg)
+    return android_id
 
 
 def _safe_route(url: str) -> str:
@@ -131,6 +154,23 @@ def _fdfe_url(path: str) -> str:
         msg = "Stream URLs must use the Google Play API origin"
         raise ValueError(msg)
     return str(url)
+
+
+def _delivery_languages(primary: str, additional_locales: Sequence[str]) -> str:
+    languages = [primary]
+    if isinstance(additional_locales, str):
+        additional_locales = (additional_locales,)
+    for locale in additional_locales:
+        if not locale.strip():
+            continue
+        # DFE uses language_COUNTRY without the script, or just the language for a split.
+        match = re.fullmatch(r"([a-zA-Z]{2,8})(?:[-_][a-zA-Z]{4})?(?:[-_]([a-zA-Z]{2}|[0-9]{3}))?", locale.strip())
+        if not match:
+            msg = "Invalid delivery locale"
+            raise ValueError(msg)
+        language, country = match.groups()
+        languages.append(f"{language.lower()}_{country.upper()}" if country else language.lower())
+    return ",".join(dict.fromkeys(languages))
 
 
 def _elapsed_ms(started: float) -> int:
@@ -177,26 +217,16 @@ class AuthData:
     experiments_config_token: str = ""
     gcm_token: str = ""
     dfe_cookie: str = ""
+    security_token: int | None = None
 
     def __repr__(self) -> str:
-        hidden_fields = {"email", "gsf_id", "dfe_cookie"}
-        values = []
+        hidden_fields = {"email", "gsf_id", "dfe_cookie", "security_token"}
+        values: list[str] = []
         for field in fields(self):
             value = getattr(self, field.name)
             preview = "<redacted>" if field.name in hidden_fields else _token_preview(value)
             values.append(f"{field.name}={preview!r}")
         return f"AuthData({', '.join(values)})"
-
-
-@dataclass(repr=False)
-class PlayFile:
-    name: str
-    url: str
-    size: int
-    type: PlayFileType
-
-    def __repr__(self) -> str:
-        return f"PlayFile(name={self.name!r}, url='<redacted>', size={self.size!r}, type={self.type!r})"
 
 
 class GooglePlayAPI:
@@ -209,6 +239,8 @@ class GooglePlayAPI:
             self.locale = Locale.parse(locale or default_locale() or "en_US")
         self.device = Device(device, self.locale)
         self.auth_data = auth_data
+        if auth_data.security_token is not None:
+            self.set_device_identity(auth_data.gsf_id, auth_data.security_token)
         self.client = httpx.AsyncClient(timeout=60.0, follow_redirects=True)
 
         if not (self.has_gsf_auth or self.has_oauth_auth or self.has_aas_auth or self.has_token_auth):
@@ -249,6 +281,27 @@ class GooglePlayAPI:
     @property
     def has_token_auth(self) -> bool:
         return bool(self.auth_data.email and self.auth_data.auth_token)
+
+    def set_device_identity(self, gsf_id: str, security_token: int) -> None:
+        """Restore a hexadecimal GSF ID and the security token returned by the same check-in."""
+        android_id = _validate_device_identity(gsf_id, security_token)
+        self._update_device_identity(android_id, security_token)
+
+    def get_device_identity(self) -> tuple[str, int] | None:
+        """Return the GSF ID and security token for a later check-in. Keep the pair private."""
+        if not self.auth_data.gsf_id or self.auth_data.security_token is None:
+            return None
+        return self.auth_data.gsf_id, self.auth_data.security_token
+
+    def _update_device_identity(self, android_id: int, security_token: int | None) -> None:
+        # A re-registration can omit the token, but it never belongs to another device.
+        if _parse_gsf_id(self.auth_data.gsf_id) != android_id:
+            self.auth_data.security_token = None
+            self.auth_data.device_check_in_consistency_token = ""
+            self.auth_data.device_config_token = ""
+        self.auth_data.gsf_id = f"{android_id:x}"
+        if security_token is not None:
+            self.auth_data.security_token = security_token
 
     @staticmethod
     def parse_form_response(response: bytes) -> dict[str, str]:
@@ -297,7 +350,8 @@ class GooglePlayAPI:
         return headers
 
     def get_items_headers(self) -> dict[str, str]:
-        if not self.has_gsf_auth or not re.fullmatch(r"[0-9a-fA-F]{1,16}", self.auth_data.gsf_id):
+        android_id = _parse_gsf_id(self.auth_data.gsf_id)
+        if not self.has_gsf_auth or android_id is None:
             msg = "getItems requires a hexadecimal GSF ID and an auth token. Try calling setup() first."
             raise AuthExceptionError(msg)
 
@@ -308,7 +362,7 @@ class GooglePlayAPI:
             "User-Agent": self.device.dalvik_user_agent_string,
             "Accept-Language": language,
             "X-DFE-UserLanguages": language,
-            "X-PS-RH": self.device.generate_request_header(int(self.auth_data.gsf_id, 16)),
+            "X-PS-RH": self.device.generate_request_header(android_id),
             "X-DFE-Item-Field-Mask": DEFAULT_DFE_ITEM_FIELD_MASK,
             "Content-Type": "application/x-protobuf",
         }
@@ -335,16 +389,36 @@ class GooglePlayAPI:
         params["callerSig"] = DEFAULT_CALLER_SIG
         return params
 
-    async def _request(
-        self, method: str, url: str, *, raise_for_status: bool = True, _artifact: bool = False, **request_kwargs: Any
-    ) -> httpx.Response:
-        route = "artifact" if _artifact else _safe_route(url)
+    @asynccontextmanager
+    async def _stream_request(
+        self, method: str, url: str, *, artifact: bool = False, raise_for_status: bool = True, **request_kwargs: Any
+    ) -> AsyncGenerator[httpx.Response, None]:
+        route = "artifact" if artifact else _safe_route(url)
         request_id = next(_REQUEST_IDS)
         started = perf_counter()
         context = {"http_method": method, "http_route": route, "request_id": request_id}
         logger.debug("%s %s request", method, route, extra=context)
         try:
-            resp = await self.client.request(method, url, **request_kwargs)
+            async with self.client.stream(method, url, **request_kwargs) as resp:
+                if not artifact:
+                    await resp.aread()
+                try:
+                    if raise_for_status:
+                        _raise_for_status(resp, method, route)
+                    yield resp
+                finally:
+                    logger.debug(
+                        "%s %s returned %s",
+                        method,
+                        route,
+                        resp.status_code,
+                        extra={
+                            **context,
+                            "http_status": resp.status_code,
+                            "elapsed_ms": _elapsed_ms(started),
+                            "response_bytes": resp.num_bytes_downloaded if artifact else len(resp.content),
+                        },
+                    )
         except httpx.RequestError as error:
             error_type = type(error).__name__
             logger.debug(
@@ -359,21 +433,10 @@ class GooglePlayAPI:
         except httpx.InvalidURL:
             msg = f"{method} {route} failed: invalid URL"
             raise httpx.InvalidURL(msg) from None
-        logger.debug(
-            "%s %s returned %s",
-            method,
-            route,
-            resp.status_code,
-            extra={
-                **context,
-                "http_status": resp.status_code,
-                "elapsed_ms": _elapsed_ms(started),
-                "response_bytes": len(resp.content),
-            },
-        )
-        if raise_for_status:
-            _raise_for_status(resp, method, route)
-        return resp
+
+    async def _request(self, method: str, url: str, **request_kwargs: Any) -> httpx.Response:
+        async with self._stream_request(method, url, **request_kwargs) as response:
+            return response
 
     async def _play_request(self, method: str, url: str, **request_kwargs: Any) -> ResponseWrapper:
         resp = await self._request(method, url, raise_for_status=True, **request_kwargs)
@@ -381,7 +444,7 @@ class GooglePlayAPI:
 
     async def setup(self, force: bool = False) -> None:
         logger.info("auth setup started", extra={"force": force})
-        if self.auth_data.gsf_id and self.auth_data.auth_token and not force:
+        if not force and self.has_gsf_auth:
             logger.info("auth ready", extra={"reused": True})
             return  # Manual GSF ID and Auth Token can skip setup
 
@@ -389,9 +452,18 @@ class GooglePlayAPI:
             self.auth_data.aas_token = await self.generate_aas_token()  # If OAuth, get the AAS token first
 
         checkin_request = self.device.generate_android_checkin_request()
-        checkin_response = await self.check_in(checkin_request.SerializeToString())
+        if self.auth_data.security_token is not None:
+            android_id = _validate_device_identity(self.auth_data.gsf_id, self.auth_data.security_token)
+            # The response uses fixed64, but the request represents the same bits as int64.
+            checkin_request.id = android_id - (1 << 64) if android_id >= (1 << 63) else android_id
+            checkin_request.security_token = self.auth_data.security_token
 
-        self.auth_data.gsf_id = f"{checkin_response.android_id:x}"
+        checkin_response = await self.check_in(checkin_request.SerializeToString())
+        if not checkin_response.android_id:
+            msg = "Check-in response did not contain a valid GSF ID."
+            raise AuthExceptionError(msg)
+        security_token = checkin_response.security_token if checkin_response.HasField("security_token") else None
+        self._update_device_identity(checkin_response.android_id, security_token)
         self.auth_data.device_check_in_consistency_token = checkin_response.device_checkin_consistency_token
 
         upload_device_response = await self.upload_device_config()
@@ -518,7 +590,7 @@ class GooglePlayAPI:
     async def get_user_profile(self) -> UserProfile | None:
         headers = self.get_default_headers()
         resp = await self._request("GET", URL_USER_PROFILE, headers=headers, raise_for_status=False)
-        if resp.status_code == httpx.codes.NOT_FOUND:
+        if resp.status_code == HTTPStatus.NOT_FOUND:
             return None
         route = _safe_route(URL_USER_PROFILE)
         _raise_for_status(resp, "GET", route)
@@ -537,15 +609,29 @@ class GooglePlayAPI:
         resp = await self._play_request("POST", URL_BULK_DETAILS, headers=headers, content=request)
         return list(resp.payload.bulk_details_response.entry)
 
-    async def get_items(self, package_names: list[str]) -> list[ItemResponse.Item]:
-        """Fetch app metadata in the same format as stream items. Play can omit unknown packages."""
+    async def get_items(
+        self, package_names: list[str], *, installed: Mapping[str, InstalledApp] | None = None
+    ) -> list[ItemResponse.Item]:
+        """Fetch metadata in the same format as stream items. Play can omit unknown packages.
+
+        Describe installed copies by package name to request patch sizes. Include the derived
+        APK ID and a positive version code. Nonpositive versions are ignored.
+        """
+        installed = installed or {}
+        if installed and (unknown := installed.keys() - set(package_names)):
+            msg = f"Installed app {min(unknown)} was not requested"
+            raise ValueError(msg)
         if not package_names:
             return []
 
         headers = self.get_items_headers()
         request = ItemRequest()
         for package_name in package_names:
-            request.items.add().info.identifier.id = package_name
+            wrapper = request.items.add()
+            wrapper.info.identifier.id = package_name
+            app = installed.get(package_name)
+            if app is not None and app.version_code > 0:
+                wrapper.item.item_container.app_container.app.CopyFrom(app)
         response = await self._request("POST", URL_GET_ITEMS, headers=headers, content=request.SerializeToString())
         items = _decode_response(ItemResponse, response, "POST", _safe_route(URL_GET_ITEMS)).item
         # Play can silently serve device-only results when it rejects the account token.
@@ -642,7 +728,7 @@ class GooglePlayAPI:
         elif review_filter in [ReviewFilter.POSITIVE, ReviewFilter.CRITICAL]:
             params["sent"] = review_filter
         else:
-            params["rating"] = review_filter
+            params["rating"] = review_filter.removeprefix("rating=")
 
         resp = await self._play_request("GET", URL_REVIEWS, headers=headers, params=params)
         return resp.payload.review_response
@@ -729,7 +815,7 @@ class GooglePlayAPI:
         try:
             resp = await self._play_request("GET", URL_TOP_CHART, headers=headers, params=params)
         except httpx.HTTPStatusError as error:
-            if error.response.status_code == httpx.codes.NOT_FOUND:
+            if error.response.status_code == HTTPStatus.NOT_FOUND:
                 return None
             raise
         return _stream_list_response(resp)
@@ -750,7 +836,7 @@ class GooglePlayAPI:
         try:
             resp = await self._play_request("POST", URL_PURCHASE, headers=headers, params=params)
         except httpx.HTTPStatusError as error:
-            if error.response.status_code == httpx.codes.BAD_REQUEST:
+            if error.response.status_code == HTTPStatus.BAD_REQUEST:
                 return ""
             raise
         return resp.payload.buy_response.encoded_delivery_token
@@ -769,8 +855,11 @@ class GooglePlayAPI:
         installed_derived_apk_id: int | None = None,
         installed_frosting_id: int | None = None,
         patch_formats: Sequence[PatchFormat] | None = None,
+        additional_locales: Sequence[str] | None = None,
     ) -> DeliveryResponse:
         headers = self.get_default_headers()
+        if additional_locales:
+            headers["X-DFE-UserLanguages"] = _delivery_languages(self.device.user_languages, additional_locales)
         params = {"ot": str(offer_type), "doc": package_name, "vc": str(update_version_code)}
         requested_formats: list[tuple[str, str]] = []
 
@@ -826,7 +915,11 @@ class GooglePlayAPI:
         installed_derived_apk_id: int | None = None,
         installed_frosting_id: int | None = None,
         patch_formats: Sequence[PatchFormat] | None = None,
+        additional_locales: Sequence[str] | None = None,
     ) -> DeliveryResponse:
+        if additional_locales:
+            # Validate before acquiring the app.
+            _delivery_languages(self.device.user_languages, additional_locales)
         # https://gitlab.com/AuroraOSS/gplayapi/-/commit/2180d4a50efac9b86f83e2bfb84db3366d41476d
         # It doesn't matter if this fails
         try:
@@ -851,10 +944,13 @@ class GooglePlayAPI:
             installed_derived_apk_id=installed_derived_apk_id,
             installed_frosting_id=installed_frosting_id,
             patch_formats=patch_formats,
+            additional_locales=additional_locales,
         )
 
         if delivery_response.status == DeliveryResponseStatus.SUCCESS:
-            if not self.parse_delivery_response(package_name, delivery_response, version_code=version_code):
+            if not has_patch(delivery_response) and not self.parse_delivery_response(
+                package_name, delivery_response, version_code=version_code
+            ):
                 raise EmptyDownloadsError
             logger.debug(
                 "purchase complete for %r",
@@ -894,6 +990,7 @@ class GooglePlayAPI:
         installed_derived_apk_id: int | None = None,
         installed_frosting_id: int | None = None,
         patch_formats: Sequence[PatchFormat] | None = None,
+        additional_locales: Sequence[str] | None = None,
     ) -> None:
         started = perf_counter()
         logger.info("download started for %r", package_name)
@@ -903,8 +1000,12 @@ class GooglePlayAPI:
         output_dir.mkdir(parents=True, exist_ok=True)
 
         details = await self.get_app_details_by_package_name(package_name)
-        vc = version_code or details.item.details.app_details.version_code
-        ot = offer_type or details.item.offer[0].offer_type
+        app_details = details.item.details.app_details
+        vc = version_code or app_details.version_code
+        if not vc:
+            msg = "App details did not include a version code"
+            raise ValueError(msg)
+        ot = offer_type or next((offer.offer_type for offer in details.item.offer), 1)
 
         delivery_response = await self.purchase(
             package_name=package_name,
@@ -917,56 +1018,50 @@ class GooglePlayAPI:
             installed_derived_apk_id=installed_derived_apk_id,
             installed_frosting_id=installed_frosting_id,
             patch_formats=patch_formats,
+            additional_locales=additional_locales,
         )
 
         files = self.parse_delivery_response(package_name, delivery_response, version_code=vc)
+        if not include_dex:
+            files = [file for file in files if file.type != PlayFileType.DEX]
         if not files:
             raise EmptyDownloadsError
         downloaded_bytes = 0
-        file_count = 0
-        if len(files) == 1:
-            output_path = output_dir / (custom_apk_name or files[0].name)
-            downloaded_bytes += await self._save_play_file(files[0], output_path)
-            file_count += 1
-        else:
+        # XAPK creation cleans up its inputs. Isolate them from any loose APKs in the output directory.
+        archive = use_xapk and len(files) > 1
+        with TemporaryDirectory(dir=output_dir) if archive else nullcontext(output_dir) as directory:
+            work_dir = Path(directory)
             for file in files:
-                if file.type == PlayFileType.DEX and not include_dex:
-                    continue
-                output_path = output_dir / file.name
-                downloaded_bytes += await self._save_play_file(file, output_path)
-                file_count += 1
-
-        if use_xapk and len(files) > 1:
-            self.make_xapk(
-                details.item.details.app_details.package_name,
-                details,
-                files,
-                output_dir,
-                custom_apk_name,
-                include_dex,
-            )
+                name = custom_apk_name if custom_apk_name and len(files) == 1 else file.name
+                downloaded_bytes += await self._save_play_file(file, work_dir / name)
+            if archive:
+                served = delivery_response.app_delivery_data.served_version_code or vc
+                if served != app_details.version_code:
+                    app_details.version_code = served
+                    app_details.ClearField("version_string")
+                await asyncio.to_thread(self.make_xapk, package_name, details, files, work_dir, "bundle", include_dex)
+                (work_dir / "bundle.xapk").replace(output_dir / f"{custom_apk_name or package_name}.xapk")
         logger.info(
             "download complete for %r",
             package_name,
             extra={
                 "version_code": vc,
                 "offer_type": ot,
-                "file_count": file_count,
+                "file_count": len(files),
                 "downloaded_bytes": downloaded_bytes,
                 "elapsed_ms": _elapsed_ms(started),
             },
         )
 
     async def _save_play_file(self, file: PlayFile, output_path: Path) -> int:
-        response = await self._request("GET", file.url, _artifact=True)
-        actual_size = len(response.content)
-        if file.size < 0:
-            msg = f"Invalid download size: {file.size}"
-            raise ValueError(msg)
-        if actual_size != file.size:
-            msg = f"Download size mismatch: expected {file.size} bytes, got {actual_size}"
-            raise ValueError(msg)
-        output_path.write_bytes(response.content)
+        if (file.sha256 or file.sha1) and await asyncio.to_thread(file.already_downloaded, output_path):
+            logger.debug("existing file verified", extra={"file_type": file.type.value})
+            return 0
+        headers = {"Accept-Encoding": "identity"}
+        if file.cookie:
+            headers["Cookie"] = file.cookie
+        async with self._stream_request("GET", file.gzip_url or file.url, artifact=True, headers=headers) as response:
+            actual_size = await file.save(response, output_path)
         logger.debug(
             "file download complete",
             extra={"file_type": file.type.value, "byte_count": actual_size, "expected_bytes": file.size},
@@ -992,9 +1087,7 @@ class GooglePlayAPI:
                 if file.type == PlayFileType.DEX and not include_dex:
                     continue
                 zipf.write(output_dir / file.name, arcname=file.name)
-            if base_file is not None and (
-                icon_data := self.extract_icon_from_apk((output_dir / base_file.name).read_bytes())
-            ):
+            if base_file is not None and (icon_data := self.extract_icon_from_apk(output_dir / base_file.name)):
                 manifest["icon"] = "icon.png"
                 manifest_path.write_text(json.dumps(manifest, indent=4, ensure_ascii=False))
                 zipf.writestr("icon.png", icon_data)
@@ -1012,7 +1105,7 @@ class GooglePlayAPI:
         logger.debug("xapk created", extra={"input_file_count": len(cleanup_paths)})
 
     @staticmethod
-    def extract_icon_from_apk(apk_data: bytes) -> bytes | None:
+    def extract_icon_from_apk(apk_data: bytes | Path) -> bytes | None:
         icon_paths = [
             "res/mipmap-xxxhdpi-v4/app_icon.png",
             "res/mipmap-xxhdpi-v4/app_icon.png",
@@ -1022,7 +1115,7 @@ class GooglePlayAPI:
             "res/mipmap-ldpi-v4/app_icon.png",
         ]
 
-        with ZipFile(BytesIO(apk_data)) as apk:
+        with ZipFile(BytesIO(apk_data) if isinstance(apk_data, bytes) else apk_data) as apk:
             for icon_path in icon_paths:
                 try:
                     with apk.open(icon_path) as icon_file:
@@ -1063,9 +1156,9 @@ class GooglePlayAPI:
                         "install_path": f"Android/obb/{details.package_name}/{file.name}",
                     }
                 )
-            elif file.type == PlayFileType.SPLIT:
+            elif file.type in (PlayFileType.SPLIT, PlayFileType.ASSET_PACK):
                 manifest["total_size"] += file.size
-                manifest["split_apks"].append({"file": file.name, "id": file.name.replace(".apk", "")})
+                manifest["split_apks"].append({"file": file.name, "id": file.name.removesuffix(".apk")})
             # I don't think XAPK manifest has a standard way to include DEX files?
             # https://openxapkfile.net/manifest.html
             elif file.type == PlayFileType.DEX and include_dex:
@@ -1075,61 +1168,4 @@ class GooglePlayAPI:
     def parse_delivery_response(
         self, package_name: str, response: DeliveryResponse, version_code: int = 0
     ) -> list[PlayFile]:
-        delivery_data = response.app_delivery_data
-
-        files: list[PlayFile] = []
-        if delivery_data.download_url.strip():
-            files.append(
-                PlayFile(
-                    name="base.apk",
-                    url=delivery_data.download_url,
-                    size=delivery_data.download_size,
-                    type=PlayFileType.BASE,
-                )
-            )
-        for additional_file in delivery_data.additional_file:
-            if not additional_file.download_url.strip():
-                continue
-            is_obb = additional_file.file_type == 0
-            file_type = "main" if is_obb else "patch"
-            obb_version_code = additional_file.version_code or version_code
-            files.append(
-                PlayFile(
-                    name=f"{file_type}.{obb_version_code}.{package_name}.obb",
-                    url=additional_file.download_url,
-                    size=additional_file.download_size,
-                    type=PlayFileType.OBB if is_obb else PlayFileType.PATCH,
-                )
-            )
-        for split in delivery_data.split_delivery_data:
-            if not split.download_url.strip():
-                continue
-            files.append(
-                PlayFile(
-                    name=f"{split.name}.apk",
-                    url=split.download_url,
-                    size=split.download_size,
-                    type=PlayFileType.SPLIT,
-                )
-            )
-            if split.HasField("dex_metadata") and split.dex_metadata.download_url.strip():
-                files.append(
-                    PlayFile(
-                        name=f"{split.name}.dm",
-                        url=split.dex_metadata.download_url,
-                        size=split.dex_metadata.download_size,
-                        type=PlayFileType.DEX,
-                    )
-                )
-
-        if delivery_data.HasField("dex_metadata") and delivery_data.dex_metadata.download_url.strip():
-            files.append(
-                PlayFile(
-                    name="base.dm",
-                    url=delivery_data.dex_metadata.download_url,
-                    size=delivery_data.dex_metadata.download_size,
-                    type=PlayFileType.DEX,
-                )
-            )
-
-        return files if any(file.type != PlayFileType.DEX for file in files) else []
+        return delivery_files(package_name, response, version_code)

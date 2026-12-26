@@ -1,18 +1,24 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 from __future__ import annotations
 
+import gzip
+import json
 import unittest
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 from zipfile import ZipFile
 
 import httpx
 
-from pyplay import AuthData, GooglePlayAPI, PlayFile
+from pyplay import AuthData, GooglePlayAPI, PlayFile, PurchaseError
 from pyplay.constants import PlayFileType
-from pyplay.playprotos.google_play import DetailsResponse, ResponseWrapperApi
+from pyplay.playprotos.google_play import DeliveryResponse, DetailsResponse, ResponseWrapperApi
+
+# Play encodes artifact digests as unpadded URL-safe base64. Both values are for b"apk".
+APK_SHA256 = "3TfC1ydPfqmCy4M5DDaRj-6c6IiQc8RLaM3AC9uMPgQ"
+APK_SHA1 = "9fzh06CSkZf4u_lCPuUHZXQgxMA"
 
 
 def app_details() -> DetailsResponse:
@@ -45,18 +51,138 @@ class DownloadTests(unittest.IsolatedAsyncioTestCase):
         self.directory = TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.output_dir = Path(self.directory.name)
+        self.delivery = DeliveryResponse(status=1)
+        self.delivery.app_delivery_data.download_url = "https://example.invalid/base.apk"
+        self.delivery.app_delivery_data.download_size = 3
+        self.enterContext(patch.object(self.api, "get_app_details_by_package_name", return_value=app_details()))
+        self.enterContext(patch.object(self.api, "purchase", return_value=self.delivery))
 
     async def download(self, files: list[PlayFile], *, include_dex: bool = False) -> None:
-        with (
-            patch.object(self.api, "get_app_details_by_package_name", AsyncMock(return_value=app_details())),
-            patch.object(self.api, "purchase", AsyncMock(return_value=None)),
-            patch.object(self.api, "parse_delivery_response", return_value=files),
-        ):
+        with patch.object(self.api, "parse_delivery_response", return_value=files):
             await self.api.download_app("example.app", self.output_dir, use_xapk=False, include_dex=include_dex)
 
     async def test_valid_download_is_saved(self) -> None:
         await self.download([play_file()])
         self.assertEqual((self.output_dir / "base.apk").read_bytes(), b"apk")
+
+    async def test_only_verified_downloads_are_reused(self) -> None:
+        output = self.output_dir / "base.apk"
+        output.write_bytes(b"old")
+        self.delivery.app_delivery_data.sha256 = APK_SHA256
+        await self.api.download_app("example.app", self.output_dir)
+        self.assertEqual(output.read_bytes(), b"apk")
+        await self.api.download_app("example.app", self.output_dir)
+        self.assertEqual(len(self.requests), 1)
+
+    async def test_hash_mismatches_preserve_existing_files(self) -> None:
+        output = self.output_dir / "base.apk"
+        output.write_bytes(b"old")
+        self.content = b"bad"
+        data = self.delivery.app_delivery_data
+        for field, digest in (("sha256", APK_SHA256), ("sha1", APK_SHA1)):
+            with self.subTest(field=field):
+                setattr(data, field, digest)
+                with self.assertRaises((ValueError, OSError)):
+                    await self.api.download_app("example.app", self.output_dir)
+                self.assertEqual(output.read_bytes(), b"old")
+                data.ClearField(field)
+
+    async def test_large_gzip_download_requires_a_complete_stream(self) -> None:
+        data = self.delivery.app_delivery_data
+        payload = b"apk" * 100_000
+        data.download_size = len(payload)
+        data.compressed_download_url = "https://example.invalid/private.gz"
+        self.content = gzip.compress(payload)
+        await self.api.download_app("example.app", self.output_dir)
+        output = self.output_dir / "base.apk"
+        self.assertEqual(output.read_bytes(), payload)
+        self.content = self.content[:-1]
+        with self.assertRaisesRegex(ValueError, "gzip"):
+            await self.api.download_app("example.app", self.output_dir)
+        self.assertEqual(output.read_bytes(), payload)
+        self.assertEqual(list(self.output_dir.iterdir()), [output])
+
+    async def test_patch_only_split_rejects_incomplete_download_before_writing(self) -> None:
+        split = self.delivery.app_delivery_data.split_delivery_data.add(name="config.en")
+        split.patch_data.download_url = "https://example.invalid/update.patch"
+        with self.assertRaisesRegex(PurchaseError, "binary patch"):
+            await self.api.download_app("example.app", self.output_dir)
+        self.assertEqual(self.requests, [])
+        self.assertFalse(list(self.output_dir.iterdir()))
+
+    async def test_xapk_isolates_loose_files_and_uses_served_version(self) -> None:
+        for name in ("base.apk", "manifest.json"):
+            (self.output_dir / name).write_bytes(b"keep this")
+        data = self.delivery.app_delivery_data
+        data.served_version_code = 25
+        data.ClearField("download_url")
+        data.split_delivery_data.add(name="config.en", download_size=3, download_url="https://example.invalid/en")
+        data.additional_file.add(file_type=0, download_size=3, download_url="https://example.invalid/obb")
+        data.additional_file.add(file_type=2, download_size=3, download_url="https://example.invalid/pack")
+        details = app_details()
+        details.item.ClearField("offer")
+        details.item.details.app_details.version_string = "latest"
+        with patch.object(self.api, "get_app_details_by_package_name", return_value=details):
+            await self.api.download_app("example.app", self.output_dir, version_code=27)
+        with ZipFile(self.output_dir / "example.app.xapk") as archive:
+            manifest = json.loads(archive.read("manifest.json"))
+            self.assertEqual(manifest["version_code"], "25")
+            self.assertEqual(manifest["version_name"], "")
+            self.assertEqual(manifest["total_size"], 9)
+            self.assertEqual(manifest["expansions"][0]["file"], "main.25.example.app.obb")
+            self.assertIn("example.app-25-asset.apk", [apk["file"] for apk in manifest["split_apks"]])
+        for name in ("base.apk", "manifest.json"):
+            self.assertEqual((self.output_dir / name).read_bytes(), b"keep this")
+
+    async def test_gzip_artifacts_are_verified_after_decompression_and_only_base_gets_cookie(self) -> None:
+        self.content = gzip.compress(b"apk")
+        data = self.delivery.app_delivery_data
+        data.sha256 = APK_SHA256
+        data.download_auth_cookie.add(name="MarketDA", value="download-secret")
+        data.compressed_download_url = "https://example.invalid/base.gz"
+        data.compressed_size = len(self.content)
+        split = data.split_delivery_data.add(
+            name="config.en", download_url="https://example.invalid/en.apk", download_size=3, sha1=APK_SHA1
+        )
+        split.compressed_app_data.type = 2
+        split.compressed_app_data.download_url = "https://example.invalid/en.gz"
+        split.compressed_app_data.size = len(self.content)
+
+        await self.api.download_app("example.app", self.output_dir, use_xapk=False)
+        cookies = {request.url.path: request.headers.get("Cookie") for request in self.requests}
+        self.assertEqual(cookies, {"/base.gz": "MarketDA=download-secret", "/en.gz": None})
+        for name in ("base.apk", "config.en.apk"):
+            self.assertEqual((self.output_dir / name).read_bytes(), b"apk")
+
+    def test_asset_packs_with_the_same_version_get_distinct_apk_names(self) -> None:
+        for name in ("first", "second"):
+            self.delivery.app_delivery_data.additional_file.add(
+                file_type=2, version_code=1, download_size=3, download_url=f"https://example.invalid/{name}"
+            )
+        files = self.api.parse_delivery_response("example.app", self.delivery)
+        names = {file.name for file in files if file.type == PlayFileType.ASSET_PACK}
+        self.assertEqual(len(names), 2)
+        self.assertTrue(all(name.endswith(".apk") for name in names))
+
+    def test_unsafe_or_duplicate_split_names_are_rejected(self) -> None:
+        for names in (("../escape",), (r"..\escape",), ("config.en", "config.en")):
+            with self.subTest(names=names):
+                delivery = DeliveryResponse()
+                for name in names:
+                    delivery.app_delivery_data.split_delivery_data.add(
+                        name=name, download_url="https://example.invalid/split", download_size=3
+                    )
+                with self.assertRaises(ValueError):
+                    self.api.parse_delivery_response("example.app", delivery)
+
+    async def test_excluded_dex_leaves_a_single_custom_apk_instead_of_an_archive(self) -> None:
+        dex = self.delivery.app_delivery_data.dex_metadata
+        dex.download_url = "https://example.invalid/base.dm"
+        dex.download_size = 3
+        await self.api.download_app("example.app", self.output_dir, use_xapk=True, custom_apk_name="custom.apk")
+        self.assertEqual([request.url.path for request in self.requests], ["/base.apk"])
+        self.assertEqual(list(self.output_dir.iterdir()), [self.output_dir / "custom.apk"])
+        self.assertEqual((self.output_dir / "custom.apk").read_bytes(), b"apk")
 
     async def test_invalid_sizes_do_not_overwrite_existing_files(self) -> None:
         output_path = self.output_dir / "base.apk"

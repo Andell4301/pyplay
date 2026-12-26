@@ -174,8 +174,35 @@ class FormattedText(_message.Message):
     text: str
     def __init__(self, text: _Optional[str] = ...) -> None: ...
 
+class InstalledApp(_message.Message):
+    __slots__ = ("version_code", "splits", "derived_apk_id", "frosting_id")
+    VERSION_CODE_FIELD_NUMBER: _ClassVar[int]
+    SPLITS_FIELD_NUMBER: _ClassVar[int]
+    DERIVED_APK_ID_FIELD_NUMBER: _ClassVar[int]
+    FROSTING_ID_FIELD_NUMBER: _ClassVar[int]
+    version_code: int
+    splits: _containers.RepeatedScalarFieldContainer[str]
+    derived_apk_id: int
+    frosting_id: int
+    def __init__(self, version_code: _Optional[int] = ..., splits: _Optional[_Iterable[str]] = ..., derived_apk_id: _Optional[int] = ..., frosting_id: _Optional[int] = ...) -> None: ...
+
 class ItemRequest(_message.Message):
     __slots__ = ("items",)
+    class Item(_message.Message):
+        __slots__ = ("item_container",)
+        class ItemContainer(_message.Message):
+            __slots__ = ("app_container",)
+            class AppContainer(_message.Message):
+                __slots__ = ("app",)
+                APP_FIELD_NUMBER: _ClassVar[int]
+                app: InstalledApp
+                def __init__(self, app: _Optional[_Union[InstalledApp, _Mapping]] = ...) -> None: ...
+            APP_CONTAINER_FIELD_NUMBER: _ClassVar[int]
+            app_container: ItemRequest.Item.ItemContainer.AppContainer
+            def __init__(self, app_container: _Optional[_Union[ItemRequest.Item.ItemContainer.AppContainer, _Mapping]] = ...) -> None: ...
+        ITEM_CONTAINER_FIELD_NUMBER: _ClassVar[int]
+        item_container: ItemRequest.Item.ItemContainer
+        def __init__(self, item_container: _Optional[_Union[ItemRequest.Item.ItemContainer, _Mapping]] = ...) -> None: ...
     class Info(_message.Message):
         __slots__ = ("identifier",)
         class Identifier(_message.Message):
@@ -187,10 +214,12 @@ class ItemRequest(_message.Message):
         identifier: ItemRequest.Info.Identifier
         def __init__(self, identifier: _Optional[_Union[ItemRequest.Info.Identifier, _Mapping]] = ...) -> None: ...
     class ItemWrapper(_message.Message):
-        __slots__ = ("info",)
+        __slots__ = ("info", "item")
         INFO_FIELD_NUMBER: _ClassVar[int]
+        ITEM_FIELD_NUMBER: _ClassVar[int]
         info: ItemRequest.Info
-        def __init__(self, info: _Optional[_Union[ItemRequest.Info, _Mapping]] = ...) -> None: ...
+        item: ItemRequest.Item
+        def __init__(self, info: _Optional[_Union[ItemRequest.Info, _Mapping]] = ..., item: _Optional[_Union[ItemRequest.Item, _Mapping]] = ...) -> None: ...
     ITEMS_FIELD_NUMBER: _ClassVar[int]
     items: _containers.RepeatedCompositeFieldContainer[ItemRequest.ItemWrapper]
     def __init__(self, items: _Optional[_Iterable[_Union[ItemRequest.ItemWrapper, _Mapping]]] = ...) -> None: ...

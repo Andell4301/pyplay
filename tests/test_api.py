@@ -10,8 +10,16 @@ from zipfile import ZipFile
 
 import httpx
 
-from pyplay import AuthData, AuthExceptionError, EmptyDownloadsError, GooglePlayAPI, ProtobufResponseError
-from pyplay.constants import CategoryType, MyAppsClusterType, PatchFormat, PlayFileType, StreamType, TokenService
+from pyplay import AuthData, AuthExceptionError, EmptyDownloadsError, GooglePlayAPI, InstalledApp, ProtobufResponseError
+from pyplay.constants import (
+    CategoryType,
+    MyAppsClusterType,
+    PatchFormat,
+    PlayFileType,
+    ReviewFilter,
+    StreamType,
+    TokenService,
+)
 from pyplay.playprotos.google_play import AndroidCheckinResponse, DeliveryResponse, DetailsResponse, ResponseWrapper
 from pyplay.playprotos.stream import ItemRequest, ItemResponse, StreamResponse
 
@@ -51,8 +59,32 @@ class APIRequestTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request.headers["X-DFE-Item-Field-Mask"], "GgbG3y7+RwMiDx7/0f81v4H9XbtenZKCEQ")
         body = ItemRequest.FromString(request.content)
         self.assertEqual([entry.info.identifier.id for entry in body.items], packages)
+        self.assertFalse(any(entry.HasField("item") for entry in body.items))
         self.assertEqual([item.metadata.package_name.data for item in items], ["com.example"])
         self.assertEqual(items[0].metadata.generic_metadata.summary.data, "Hi")
+
+    async def test_get_items_describes_installed_packages_for_patch_sizes(self) -> None:
+        self.api.auth_data.gsf_id = "ab12"
+        packages = ["com.example", "org.app", "org.other"]
+        installed = {
+            "org.app": InstalledApp(version_code=40, splits=["en"], derived_apk_id=7, frosting_id=1 << 32),
+            "org.other": InstalledApp(version_code=0, derived_apk_id=9),
+        }
+        # Response and installed item bytes encoded with Aurora's Item.proto.
+        self.body = bytes.fromhex("5a2412220a090a076f72672e6170701203d201001a10da010d0a0b0a0908292205082810c00c")
+        items = await self.api.get_items(packages, installed=installed)
+        request = ItemRequest.FromString(self.requests[0].content)
+        self.assertFalse(request.items[0].HasField("item"))
+        self.assertFalse(request.items[2].HasField("item"))
+        self.assertEqual(request.items[1].info.identifier.id, "org.app")
+        self.assertEqual(request.items[1].item.SerializeToString().hex(), "0a120a100a0e08281202656e1807208080808010")
+        base = items[0].metadata.generic_metadata.apk_metadata_wrapper.metadata.base_apk
+        self.assertEqual((base.patch.base_version_code, base.patch.size), (40, 1600))
+
+    async def test_get_items_rejects_unrequested_installed_packages(self) -> None:
+        with self.assertRaisesRegex(ValueError, "org.other"):
+            await self.api.get_items(["org.app"], installed={"org.other": InstalledApp(version_code=40)})
+        self.assertFalse(self.requests)
 
     async def test_get_items_handles_empty_requests_and_missing_packages(self) -> None:
         self.assertEqual(await self.api.get_items([]), [])
@@ -151,6 +183,28 @@ class APIRequestTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.requests[-1].url.params["docid"], "developer-developer&id=42#fragment")
         self.assertEqual(len(self.requests[-1].url.params), 1)
 
+    async def test_review_filters_distinguish_star_counts_from_sentiment(self) -> None:
+        cases = [
+            (ReviewFilter.ALL, "sfilter", "ALL"),
+            (ReviewFilter.NEWEST, "sort", "0"),
+            (ReviewFilter.POSITIVE, "sent", "1"),
+            (ReviewFilter.CRITICAL, "sent", "2"),
+            (ReviewFilter.FIVE, "rating", "5"),
+            (ReviewFilter.FOUR, "rating", "4"),
+            (ReviewFilter.THREE, "rating", "3"),
+            (ReviewFilter.TWO, "rating", "2"),
+            (ReviewFilter.ONE, "rating", "1"),
+        ]
+        for review_filter, key, value in cases:
+            with self.subTest(review_filter=review_filter):
+                await self.api.get_reviews("example.app", review_filter, result_num=15)
+                params = self.requests[-1].url.params
+                self.assertEqual(dict(params), {"doc": "example.app", "n": "15", key: value})
+
+    def test_numeric_review_filters_keep_their_original_sentiment_meaning(self) -> None:
+        self.assertIs(ReviewFilter("1"), ReviewFilter.POSITIVE)
+        self.assertIs(ReviewFilter("2"), ReviewFilter.CRITICAL)
+
     async def test_add_review_reads_the_singular_user_review_field(self) -> None:
         response = ResponseWrapper()
         response.payload.review_response.user_review.title = "Great app"
@@ -207,6 +261,16 @@ class APIRequestTests(unittest.IsolatedAsyncioTestCase):
         ):
             await self.api.purchase("example.app", 42, 1)
 
+    async def test_purchase_returns_patch_only_delivery_metadata(self) -> None:
+        response = ResponseWrapper()
+        data = response.payload.delivery_response.app_delivery_data
+        data.patch_data.download_url = "https://example.invalid/update.patch"
+        self.body = response.SerializeToString()
+        with patch.object(self.api, "acquire", AsyncMock()):
+            delivery = await self.api.purchase("example.app", 42, 1, installed_version_code=40)
+        self.assertEqual(delivery.status, 1)
+        self.assertEqual(delivery.app_delivery_data.patch_data, data.patch_data)
+
     async def test_purchase_other_status_errors_still_propagate(self) -> None:
         for status in (401, 403, 429, 500):
             with self.subTest(status=status):
@@ -214,6 +278,36 @@ class APIRequestTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(httpx.HTTPStatusError) as caught:
                     await self.api.get_delivery_token("example.app", 42, 1)
                 self.assertEqual(caught.exception.response.status_code, status)
+
+    async def test_download_requests_additional_locales_only_for_delivery(self) -> None:
+        response = ResponseWrapper()
+        response.payload.details_response.item.details.app_details.version_code = 42
+        response.payload.details_response.item.offer.add(offer_type=1)
+        response.payload.delivery_response.status = 1
+        response.payload.delivery_response.app_delivery_data.download_url = "https://example.invalid/base.apk"
+        response.payload.delivery_response.app_delivery_data.download_size = 3
+        self.body = response.SerializeToString()
+
+        with TemporaryDirectory() as directory, patch.object(self.api, "_save_play_file", AsyncMock(return_value=3)):
+            await self.api.download_app(
+                "example.app",
+                Path(directory),
+                additional_locales=["DE", "fr-ca", " en-US ", "zh_Hans_CN", "fr_CA", "de", "es-419", ""],
+            )
+
+        self.assertEqual(self.requests[-1].url.path, "/fdfe/delivery")
+        self.assertEqual(self.requests[-1].headers["X-DFE-UserLanguages"], "en_US,de,fr_CA,zh_CN,es_419")
+        self.assertEqual(self.requests[-1].headers["Accept-Language"], "en-US")
+        for request in self.requests[:-1]:
+            self.assertEqual(request.headers["X-DFE-UserLanguages"], "en_US")
+        await self.api.get_delivery_response("example.app", 42, 1)
+        self.assertEqual(self.requests[-1].headers["X-DFE-UserLanguages"], "en_US")
+
+    async def test_delivery_rejects_malformed_locale_before_sending(self) -> None:
+        for tag in ("de,fr", "de.UTF-8", "ß_ÄX", "en-1234"):
+            with self.subTest(tag=tag), self.assertRaises(ValueError):
+                await self.api.purchase("example.app", 42, 1, additional_locales=[tag])
+        self.assertFalse(self.requests)
 
     async def test_patch_request_describes_the_installed_base(self) -> None:
         await self.api.get_delivery_response(

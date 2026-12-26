@@ -5,8 +5,9 @@ from importlib.metadata import PackageNotFoundError, version
 
 from babel import Locale
 
-from pyplay.api import AuthData, GooglePlayAPI, PlayFile
+from pyplay.api import AuthData, GooglePlayAPI
 from pyplay.device import Device, list_devices
+from pyplay.download import PlayFile
 from pyplay.exceptions import (
     AppNotFoundError,
     AppNotPurchasedError,
@@ -20,6 +21,7 @@ from pyplay.exceptions import (
     ServerError,
     UnknownError,
 )
+from pyplay.playprotos.stream import InstalledApp
 
 try:
     __version__ = version("pyplay")
@@ -37,6 +39,7 @@ __all__ = [
     "DeviceNotFoundError",
     "EmptyDownloadsError",
     "GooglePlayAPI",
+    "InstalledApp",
     "Locale",
     "PlayFile",
     "ProtobufResponseError",
