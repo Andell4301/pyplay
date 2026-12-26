@@ -5,6 +5,7 @@ import base64
 import hashlib
 import zlib
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
@@ -21,6 +22,23 @@ if TYPE_CHECKING:
 
 _CHUNK_SIZE = 64 * 1024
 _GZIP = 2
+
+
+class PackageFormat(StrEnum):
+    APK = "apk"
+    XAPK = "xapk"
+
+
+@dataclass(frozen=True)
+class DownloadedPackage:
+    """A complete package with the served version and final size on disk in bytes."""
+
+    path: Path
+    format: PackageFormat
+    package_name: str
+    version_code: int
+    version_name: str | None
+    size: int
 
 
 def _gzip_url(legacy: str, *variants: CompressedAppData) -> str:

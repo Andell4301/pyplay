@@ -38,6 +38,19 @@ After setup, `api.get_device_identity()` returns `(gsf_id, security_token)` if P
 
 A client with a GSF ID and an auth token skips setup unless you call `await api.setup(force=True)`. Forced check-ins reuse a complete pair. Read the pair again after setup in case Play updated it. The library does not persist it.
 
+You can also pass an existing device and an `httpx.AsyncClient`. The API keeps the device's locale and property overrides. If you supply a client, you control its lifetime, timeouts and redirect settings.
+
+```py
+import httpx
+from pyplay import AuthData, Device, GooglePlayAPI, Locale
+
+device = Device("google_pixel_7a", Locale.parse("ja_JP"))
+auth = AuthData(email=email, auth_token=auth_token)
+async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
+    async with GooglePlayAPI(auth, device=device, client=client) as api:
+        await api.setup()
+```
+
 ### App details
 
 After `setup()`, use `get_items` to fetch one or more packages in a single request. Play can omit packages, so match results by package name.
@@ -71,6 +84,38 @@ Use `additional_locales` with `get_delivery_response`, `purchase`, or `download_
 Downloads stream to disk and use whole-file gzip transfers when available. Pyplay checks the final size and the SHA-256 digest supplied by Play, falling back to SHA-1 when available. It reuses loose files only after a digest and size match. XAPKs are assembled separately so existing loose files survive. Only selected files count toward the two-file minimum for an XAPK.
 
 Delivery methods accept `installed_derived_apk_id`, `installed_frosting_id`, and `patch_formats` alongside a positive `installed_version_code`. The single `patch_format` argument is also supported. Use `purchase` to inspect binary patches. If Play only offers a patch for any required file, `download_app` stops before writing an incomplete package. Omit the installed version to request full files.
+
+### Downloading a single package
+
+`download_package` takes a filename stem and appends `.apk` for a standalone app or `.xapk` when multiple files are selected. It requires a base APK and replaces the destination only after the download and any archive assembly succeed. The existing `download_app` method keeps its naming, return value and loose-file behavior.
+
+```py
+from pathlib import Path
+
+package = await api.download_package("com.example.app", Path("downloads"), "release.arm64")
+print(package.path, package.size)
+```
+
+`DownloadedPackage` includes the path, format, package name, final size in bytes and served version code. If Play omits the served code, it uses the requested code. The version name is available only if the listing matches that code. XAPKs use stored members by default so nested APKs are seekable. Pass `compression=XapkCompression.DEFLATED` to compress them.
+
+### Inspecting and combining XAPKs
+
+```py
+from pathlib import Path
+from pyplay import Xapk
+
+downloads = Path("downloads")
+app = Xapk.open(downloads / "release.arm64.xapk")
+print(app.base_apk)
+app.with_split_from(downloads / "release.arm32.xapk", "config.armeabi_v7a")
+app.save(downloads / "release.xapk")
+```
+
+`app.manifest` returns a copy of the current manifest and `app.splits` maps IDs to filenames, including the base when present. Use a split ID without the `.apk` suffix. Both archives must have the same package name and version code. `with_split_from` adds or replaces a split in memory and returns the same object. The base stays intact. Keep the inputs available until saving finishes. Saving streams the selected files and atomically replaces a separate output. Pass `compression=XapkCompression.DEFLATED` to `save` for a compressed archive. Manifest JSON is limited to 16 MiB.
+
+### Inspecting errors
+
+Import `http_status`, `is_authentication_error`, `is_rate_limited` and `is_timeout` from `pyplay` and pass the caught exception. Authentication errors include HTTP 401. Rate limits correspond to HTTP 429. A timeout indicates a transport or I/O timeout. Callers decide whether to retry.
 
 ### Updating existing callers
 

@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+from http import HTTPStatus
+
+import httpx
 from google.protobuf.message import DecodeError
 
 
@@ -78,3 +81,23 @@ class PurchaseError(Exception):
     def __init__(self, reason: str = "Purchase error") -> None:
         self.reason = reason
         super().__init__(self.reason)
+
+
+def http_status(error: BaseException) -> int | None:
+    if isinstance(error, httpx.HTTPStatusError):
+        return error.response.status_code
+    if isinstance(error, ServerError):
+        return error.code
+    return None
+
+
+def is_authentication_error(error: BaseException) -> bool:
+    return isinstance(error, AuthExceptionError) or http_status(error) == HTTPStatus.UNAUTHORIZED
+
+
+def is_rate_limited(error: BaseException) -> bool:
+    return http_status(error) == HTTPStatus.TOO_MANY_REQUESTS
+
+
+def is_timeout(error: BaseException) -> bool:
+    return isinstance(error, (TimeoutError, httpx.TimeoutException))

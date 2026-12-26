@@ -12,6 +12,7 @@ import re
 import secrets
 from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, fields
+from functools import partial
 from http import HTTPStatus
 from io import BytesIO
 from itertools import count
@@ -69,7 +70,7 @@ from pyplay.constants import (
     TokenService,
 )
 from pyplay.device import Device
-from pyplay.download import PlayFile, delivery_files, has_patch
+from pyplay.download import DownloadedPackage, PackageFormat, PlayFile, delivery_files, has_patch
 from pyplay.exceptions import AuthExceptionError, EmptyDownloadsError, ProtobufResponseError, PurchaseError
 from pyplay.playprotos.acquire_app import AcquireRequest, AcquireResponseWrapper
 from pyplay.playprotos.google_play import (
@@ -82,6 +83,7 @@ from pyplay.playprotos.google_play import (
     UploadDeviceConfigRequest,
 )
 from pyplay.playprotos.stream import ItemRequest, ItemResponse, StreamResponse
+from pyplay.xapk import XapkCompression
 
 T = TypeVar("T", bound=Message)
 
@@ -231,17 +233,24 @@ class AuthData:
 
 class GooglePlayAPI:
     def __init__(
-        self, auth_data: AuthData, device: str = "google_pixel_9a", locale: str | Locale | None = None
+        self,
+        auth_data: AuthData,
+        device: str | Device = "google_pixel_9a",
+        locale: str | Locale | None = None,
+        *,
+        client: httpx.AsyncClient | None = None,
     ) -> None:
-        if isinstance(locale, Locale):
-            self.locale = locale
+        if isinstance(device, Device):
+            if locale is not None and Locale.parse(locale) != device.locale:
+                msg = "The supplied locale differs from the device locale."
+                raise ValueError(msg)
+            self.device = device
         else:
-            self.locale = Locale.parse(locale or default_locale() or "en_US")
-        self.device = Device(device, self.locale)
+            self.device = Device(device, Locale.parse(locale or default_locale() or "en_US"))
+        self.locale = self.device.locale
         self.auth_data = auth_data
         if auth_data.security_token is not None:
             self.set_device_identity(auth_data.gsf_id, auth_data.security_token)
-        self.client = httpx.AsyncClient(timeout=60.0, follow_redirects=True)
 
         if not (self.has_gsf_auth or self.has_oauth_auth or self.has_aas_auth or self.has_token_auth):
             msg = (
@@ -250,13 +259,17 @@ class GooglePlayAPI:
             )
             raise AuthExceptionError(msg)
 
+        self._owns_client = client is None
+        self.client = httpx.AsyncClient(timeout=60.0, follow_redirects=True) if client is None else client
+
     async def __aenter__(self) -> Self:
         return self
 
     async def __aexit__(
         self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None
     ) -> None:
-        await self.client.aclose()
+        if self._owns_client:
+            await self.client.aclose()
 
     @property
     def language(self) -> str:
@@ -992,25 +1005,14 @@ class GooglePlayAPI:
         patch_formats: Sequence[PatchFormat] | None = None,
         additional_locales: Sequence[str] | None = None,
     ) -> None:
-        started = perf_counter()
-        logger.info("download started for %r", package_name)
-        if output_dir.is_file():
-            msg = f"Output directory {output_dir} is a file. Please provide a valid directory path."
-            raise ValueError(msg)
-        output_dir.mkdir(parents=True, exist_ok=True)
-
-        details = await self.get_app_details_by_package_name(package_name)
-        app_details = details.item.details.app_details
-        vc = version_code or app_details.version_code
-        if not vc:
-            msg = "App details did not include a version code"
-            raise ValueError(msg)
-        ot = offer_type or next((offer.offer_type for offer in details.item.offer), 1)
-
-        delivery_response = await self.purchase(
-            package_name=package_name,
-            version_code=vc,
-            offer_type=ot,
+        await self._download(
+            package_name,
+            output_dir,
+            version_code,
+            offer_type,
+            use_xapk=use_xapk,
+            custom_apk_name=custom_apk_name,
+            include_dex=include_dex,
             certificate_hash=certificate_hash,
             split_module=split_module,
             installed_version_code=installed_version_code,
@@ -1021,26 +1023,118 @@ class GooglePlayAPI:
             additional_locales=additional_locales,
         )
 
+    async def download_package(
+        self,
+        package_name: str,
+        output_dir: Path,
+        output_stem: str,
+        *,
+        compression: XapkCompression = XapkCompression.STORED,
+        version_code: int | None = None,
+        offer_type: int | None = None,
+        certificate_hash: str | None = None,
+        split_module: str | None = None,
+        installed_version_code: int | None = None,
+        patch_format: PatchFormat = PatchFormat.GZIPPED_BSDIFF,
+        include_dex: bool = False,
+        installed_derived_apk_id: int | None = None,
+        installed_frosting_id: int | None = None,
+        patch_formats: Sequence[PatchFormat] | None = None,
+        additional_locales: Sequence[str] | None = None,
+    ) -> DownloadedPackage:
+        """Download one complete package and append .apk or .xapk to the given filename stem."""
+        for name in (package_name, output_stem):
+            if not name.strip() or name in {".", ".."} or any(char in name for char in ("/", "\\", ":", "\x00")):
+                msg = "Package name and output stem must be nonempty filenames without directories."
+                raise ValueError(msg)
+        (path,), served, version_name = await self._download(
+            package_name,
+            output_dir,
+            version_code,
+            offer_type,
+            output_stem=output_stem,
+            compression=XapkCompression(compression),
+            include_dex=include_dex,
+            certificate_hash=certificate_hash,
+            split_module=split_module,
+            installed_version_code=installed_version_code,
+            patch_format=patch_format,
+            installed_derived_apk_id=installed_derived_apk_id,
+            installed_frosting_id=installed_frosting_id,
+            patch_formats=patch_formats,
+            additional_locales=additional_locales,
+        )
+        return DownloadedPackage(
+            path=path,
+            format=PackageFormat(path.suffix[1:]),
+            package_name=package_name,
+            version_code=served,
+            version_name=version_name,
+            size=path.stat().st_size,
+        )
+
+    async def _download(
+        self,
+        package_name: str,
+        output_dir: Path,
+        version_code: int | None,
+        offer_type: int | None,
+        *,
+        include_dex: bool,
+        use_xapk: bool = True,
+        custom_apk_name: str | None = None,
+        output_stem: str | None = None,
+        compression: XapkCompression = XapkCompression.STORED,
+        **purchase_options: Any,
+    ) -> tuple[list[Path], int, str | None]:
+        started = perf_counter()
+        logger.info("download started for %r", package_name)
+        if output_dir.is_file():
+            msg = f"Output directory {output_dir} is a file. Please provide a valid directory path."
+            raise ValueError(msg)
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+        details = await self.get_app_details_by_package_name(package_name)
+        app_details = details.item.details.app_details
+        if output_stem is not None:
+            if app_details.package_name and app_details.package_name != package_name:
+                msg = "The Play listing describes a different package."
+                raise ValueError(msg)
+            app_details.package_name = package_name
+        vc = version_code or app_details.version_code
+        if not vc:
+            msg = "App details did not include a version code"
+            raise ValueError(msg)
+        ot = offer_type or next((offer.offer_type for offer in details.item.offer), 1)
+
+        delivery_response = await self.purchase(
+            package_name=package_name, version_code=vc, offer_type=ot, **purchase_options
+        )
+
         files = self.parse_delivery_response(package_name, delivery_response, version_code=vc)
         if not include_dex:
             files = [file for file in files if file.type != PlayFileType.DEX]
         if not files:
             raise EmptyDownloadsError
-        downloaded_bytes = 0
-        # XAPK creation cleans up its inputs. Isolate them from any loose APKs in the output directory.
-        archive = use_xapk and len(files) > 1
-        with TemporaryDirectory(dir=output_dir) if archive else nullcontext(output_dir) as directory:
-            work_dir = Path(directory)
-            for file in files:
-                name = custom_apk_name if custom_apk_name and len(files) == 1 else file.name
-                downloaded_bytes += await self._save_play_file(file, work_dir / name)
-            if archive:
-                served = delivery_response.app_delivery_data.served_version_code or vc
-                if served != app_details.version_code:
-                    app_details.version_code = served
-                    app_details.ClearField("version_string")
-                await asyncio.to_thread(self.make_xapk, package_name, details, files, work_dir, "bundle", include_dex)
-                (work_dir / "bundle.xapk").replace(output_dir / f"{custom_apk_name or package_name}.xapk")
+        if output_stem is not None:
+            if not any(file.type == PlayFileType.BASE for file in files):
+                msg = "The delivery does not include a base APK."
+                raise ValueError(msg)
+            custom_apk_name = f"{output_stem}.apk" if len(files) == 1 else output_stem
+        served = delivery_response.app_delivery_data.served_version_code or vc
+        if served != app_details.version_code:
+            app_details.version_code = served
+            app_details.ClearField("version_string")
+        paths, downloaded_bytes = await self._save_download(
+            package_name,
+            details,
+            files,
+            output_dir,
+            use_xapk=use_xapk,
+            custom_apk_name=custom_apk_name,
+            include_dex=include_dex,
+            compression=compression,
+        )
         logger.info(
             "download complete for %r",
             package_name,
@@ -1052,6 +1146,40 @@ class GooglePlayAPI:
                 "elapsed_ms": _elapsed_ms(started),
             },
         )
+        return paths, served, app_details.version_string or None
+
+    async def _save_download(
+        self,
+        package_name: str,
+        details: DetailsResponse,
+        files: list[PlayFile],
+        output_dir: Path,
+        *,
+        use_xapk: bool,
+        custom_apk_name: str | None,
+        include_dex: bool,
+        compression: XapkCompression,
+    ) -> tuple[list[Path], int]:
+        paths: list[Path] = []
+        downloaded_bytes = 0
+        # XAPK creation cleans up its inputs. Isolate them from any loose APKs in the output directory.
+        archive = use_xapk and len(files) > 1
+        with TemporaryDirectory(dir=output_dir) if archive else nullcontext(output_dir) as directory:
+            work_dir = Path(directory)
+            for file in files:
+                name = custom_apk_name if custom_apk_name and len(files) == 1 else file.name
+                path = work_dir / name
+                downloaded_bytes += await self._save_play_file(file, path)
+                paths.append(path)
+            if archive:
+                make_xapk = self.make_xapk
+                if compression != XapkCompression.STORED:
+                    make_xapk = partial(self.make_xapk, compression=compression)
+                await asyncio.to_thread(make_xapk, package_name, details, files, work_dir, "bundle", include_dex)
+                destination = output_dir / f"{custom_apk_name or package_name}.xapk"
+                (work_dir / "bundle.xapk").replace(destination)
+                paths = [destination]
+        return paths, downloaded_bytes
 
     async def _save_play_file(self, file: PlayFile, output_path: Path) -> int:
         if (file.sha256 or file.sha1) and await asyncio.to_thread(file.already_downloaded, output_path):
@@ -1076,13 +1204,16 @@ class GooglePlayAPI:
         output_dir: Path,
         custom_apk_name: str | None = None,
         include_dex: bool = False,
+        *,
+        compression: XapkCompression = XapkCompression.STORED,
     ) -> None:
+        compression = XapkCompression(compression)
         manifest = self.make_xapk_manifest(details, files, include_dex=include_dex)
         manifest_path = output_dir / "manifest.json"
         manifest_path.write_text(json.dumps(manifest, indent=4, ensure_ascii=False))
         base_file = next((file for file in files if file.type == PlayFileType.BASE), None)
 
-        with ZipFile(output_dir / f"{custom_apk_name or package_name}.xapk", "w") as zipf:
+        with ZipFile(output_dir / f"{custom_apk_name or package_name}.xapk", "w", compression=compression) as zipf:
             for file in files:
                 if file.type == PlayFileType.DEX and not include_dex:
                     continue

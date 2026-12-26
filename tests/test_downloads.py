@@ -12,7 +12,7 @@ from zipfile import ZipFile
 
 import httpx
 
-from pyplay import AuthData, GooglePlayAPI, PlayFile, PurchaseError
+from pyplay import AuthData, DownloadedPackage, GooglePlayAPI, PackageFormat, PlayFile, PurchaseError, XapkCompression
 from pyplay.constants import PlayFileType
 from pyplay.playprotos.google_play import DeliveryResponse, DetailsResponse, ResponseWrapperApi
 
@@ -36,8 +36,6 @@ def play_file(name: str = "base.apk", *, size: int = 3, file_type: PlayFileType 
 
 class DownloadTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
-        self.api = GooglePlayAPI(AuthData(gsf_id="test-gsf", auth_token="test-auth"), locale="en_US")
-        await self.api.client.aclose()
         self.status = 200
         self.content = b"apk"
         self.requests: list[httpx.Request] = []
@@ -46,8 +44,9 @@ class DownloadTests(unittest.IsolatedAsyncioTestCase):
             self.requests.append(request)
             return httpx.Response(self.status, content=self.content)
 
-        self.api.client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
-        self.addAsyncCleanup(self.api.client.aclose)
+        client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+        self.addAsyncCleanup(client.aclose)
+        self.api = GooglePlayAPI(AuthData(gsf_id="test-gsf", auth_token="test-auth"), locale="en_US", client=client)
         self.directory = TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.output_dir = Path(self.directory.name)
@@ -64,6 +63,79 @@ class DownloadTests(unittest.IsolatedAsyncioTestCase):
     async def test_valid_download_is_saved(self) -> None:
         await self.download([play_file()])
         self.assertEqual((self.output_dir / "base.apk").read_bytes(), b"apk")
+
+    async def test_package_returns_the_installed_apk_even_when_reusing_a_verified_file(self) -> None:
+        data = self.delivery.app_delivery_data
+        data.sha256 = APK_SHA256
+        data.dex_metadata.download_url = "https://example.invalid/base.dm"
+        data.dex_metadata.download_size = 3
+        details = app_details()
+        details.item.details.app_details.version_string = "1.2.3"
+        path = self.output_dir / "release.arm64.apk"
+        with patch.object(self.api, "get_app_details_by_package_name", return_value=details):
+            for _ in range(2):
+                package = await self.api.download_package("example.app", self.output_dir, "release.arm64")
+                self.assertEqual(package, DownloadedPackage(path, PackageFormat.APK, "example.app", 1, "1.2.3", 3))
+        self.assertEqual(len(self.requests), 1)
+        self.assertEqual(list(self.output_dir.iterdir()), [path])
+        self.assertEqual(path.read_bytes(), b"apk")
+
+    async def test_package_uses_served_version_and_requested_compression(self) -> None:
+        apk = BytesIO()
+        with ZipFile(apk, "w") as base:
+            base.writestr("AndroidManifest.xml", b"manifest")
+        self.content = apk.getvalue()
+        data = self.delivery.app_delivery_data
+        data.served_version_code = 4
+        data.download_size = len(self.content)
+        data.split_delivery_data.add(
+            name="config.en", download_url="https://example.invalid/en", download_size=len(self.content)
+        )
+        details = app_details()
+        details.item.details.app_details.version_string = "1.2.3"
+        for compression in (XapkCompression.STORED, XapkCompression.DEFLATED):
+            with self.subTest(compression=compression):
+                with patch.object(self.api, "get_app_details_by_package_name", return_value=details):
+                    package = await self.api.download_package(
+                        "example.app", self.output_dir, "app", version_code=2, compression=compression
+                    )
+                self.assertEqual(package.path, self.output_dir / "app.xapk")
+                self.assertEqual(package.format, PackageFormat.XAPK)
+                self.assertEqual(package.version_code, 4)
+                self.assertIsNone(package.version_name)
+                self.assertEqual(package.size, package.path.stat().st_size)
+                self.assertEqual(list(self.output_dir.iterdir()), [package.path])
+                with ZipFile(package.path) as archive:
+                    self.assertEqual(archive.getinfo("base.apk").compress_type, compression)
+                    self.assertEqual(archive.read("config.en.apk"), self.content)
+                    self.assertEqual(json.loads(archive.read("manifest.json"))["version_code"], "4")
+
+    async def test_package_validates_names_and_requires_a_matching_base(self) -> None:
+        for name in ("", " ", ".", "..", "../escape", r"..\escape", "name:stream", "bad\x00"):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                await self.api.download_package("example.app", self.output_dir, name)
+            with self.subTest(package=name), self.assertRaises(ValueError):
+                await self.api.download_package(name, self.output_dir, "app")
+        with self.assertRaisesRegex(ValueError, "different package"):
+            await self.api.download_package("another.app", self.output_dir, "app")
+        data = self.delivery.app_delivery_data
+        data.ClearField("download_url")
+        data.split_delivery_data.add(name="config.en", download_size=3, download_url="https://example.invalid/en")
+        with self.assertRaisesRegex(ValueError, "base APK"):
+            await self.api.download_package("example.app", self.output_dir, "app")
+        self.assertEqual(self.requests, [])
+        self.assertFalse(list(self.output_dir.iterdir()))
+
+    async def test_failed_package_leaves_the_previous_archive_intact(self) -> None:
+        path = self.output_dir / "app.xapk"
+        path.write_bytes(b"existing archive")
+        self.delivery.app_delivery_data.split_delivery_data.add(
+            name="config.en", download_size=4, download_url="https://example.invalid/en"
+        )
+        with self.assertRaisesRegex(ValueError, "size mismatch"):
+            await self.api.download_package("example.app", self.output_dir, "app")
+        self.assertEqual(list(self.output_dir.iterdir()), [path])
+        self.assertEqual(path.read_bytes(), b"existing archive")
 
     async def test_only_verified_downloads_are_reused(self) -> None:
         output = self.output_dir / "base.apk"

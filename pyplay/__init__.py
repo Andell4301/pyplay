@@ -7,7 +7,7 @@ from babel import Locale
 
 from pyplay.api import AuthData, GooglePlayAPI
 from pyplay.device import Device, list_devices
-from pyplay.download import PlayFile
+from pyplay.download import DownloadedPackage, PackageFormat, PlayFile
 from pyplay.exceptions import (
     AppNotFoundError,
     AppNotPurchasedError,
@@ -20,8 +20,13 @@ from pyplay.exceptions import (
     PurchaseError,
     ServerError,
     UnknownError,
+    http_status,
+    is_authentication_error,
+    is_rate_limited,
+    is_timeout,
 )
 from pyplay.playprotos.stream import InstalledApp
+from pyplay.xapk import Xapk, XapkCompression
 
 try:
     __version__ = version("pyplay")
@@ -37,15 +42,23 @@ __all__ = [
     "AuthExceptionError",
     "Device",
     "DeviceNotFoundError",
+    "DownloadedPackage",
     "EmptyDownloadsError",
     "GooglePlayAPI",
     "InstalledApp",
     "Locale",
+    "PackageFormat",
     "PlayFile",
     "ProtobufResponseError",
     "PurchaseError",
     "ServerError",
     "UnknownError",
+    "Xapk",
+    "XapkCompression",
     "__version__",
+    "http_status",
+    "is_authentication_error",
+    "is_rate_limited",
+    "is_timeout",
     "list_devices",
 ]

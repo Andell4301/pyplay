@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import unittest
+from http import HTTPStatus
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock, patch
@@ -10,7 +11,21 @@ from zipfile import ZipFile
 
 import httpx
 
-from pyplay import AuthData, AuthExceptionError, EmptyDownloadsError, GooglePlayAPI, InstalledApp, ProtobufResponseError
+from pyplay import (
+    AuthData,
+    AuthExceptionError,
+    Device,
+    EmptyDownloadsError,
+    GooglePlayAPI,
+    InstalledApp,
+    Locale,
+    ProtobufResponseError,
+    ServerError,
+    http_status,
+    is_authentication_error,
+    is_rate_limited,
+    is_timeout,
+)
 from pyplay.constants import (
     CategoryType,
     MyAppsClusterType,
@@ -24,10 +39,26 @@ from pyplay.playprotos.google_play import AndroidCheckinResponse, DeliveryRespon
 from pyplay.playprotos.stream import ItemRequest, ItemResponse, StreamResponse
 
 
+class ErrorInspectionTests(unittest.TestCase):
+    def test_status_helpers_distinguish_http_and_client_errors(self) -> None:
+        request = httpx.Request("GET", "https://example.invalid")
+        for status in (401, 403, 429, 500):
+            response = httpx.Response(status, request=request)
+            with self.subTest(status=status), self.assertRaises(httpx.HTTPStatusError) as caught:
+                response.raise_for_status()
+            for error in (caught.exception, ServerError(status)):
+                self.assertEqual(http_status(error), status)
+                self.assertEqual(is_authentication_error(error), status == HTTPStatus.UNAUTHORIZED)
+                self.assertEqual(is_rate_limited(error), status == HTTPStatus.TOO_MANY_REQUESTS)
+                self.assertFalse(is_timeout(error))
+        self.assertTrue(is_authentication_error(AuthExceptionError()))
+        self.assertTrue(is_timeout(httpx.ReadTimeout("response timed out")))
+        self.assertTrue(is_timeout(TimeoutError()))
+        self.assertIsNone(http_status(ValueError("unrelated")))
+
+
 class APIRequestTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
-        self.api = GooglePlayAPI(AuthData(gsf_id="test-device", auth_token="test-auth"), locale="en_US")
-        await self.api.client.aclose()
         self.body = b""
         self.status = 200
         self.requests: list[httpx.Request] = []
@@ -36,8 +67,25 @@ class APIRequestTests(unittest.IsolatedAsyncioTestCase):
             self.requests.append(request)
             return httpx.Response(self.status, content=self.body)
 
-        self.api.client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
-        self.addAsyncCleanup(self.api.client.aclose)
+        client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+        self.addAsyncCleanup(client.aclose)
+        self.api = GooglePlayAPI(AuthData(gsf_id="test-device", auth_token="test-auth"), locale="en_US", client=client)
+
+    async def test_reuses_device_and_leaves_supplied_client_open(self) -> None:
+        device = Device("google_pixel_9a", Locale.parse("ja_JP"))
+        device.override_properties({"Build.MODEL": "Override"})
+        async with GooglePlayAPI(self.api.auth_data, device, client=self.api.client) as api:
+            self.assertIs(api.device, device)
+            self.assertEqual(api.get_default_headers()["Accept-Language"], "ja-JP")
+            self.assertIn("model=Override", api.get_default_headers()["User-Agent"])
+            await api.get_app_details_by_package_name("example.app")
+        self.assertEqual(len(self.requests), 1)
+        self.assertFalse(self.api.client.is_closed)
+        with self.assertRaisesRegex(ValueError, "locale"):
+            GooglePlayAPI(self.api.auth_data, device, locale="en_US")
+        async with GooglePlayAPI(self.api.auth_data, device, locale="ja_JP") as owned:
+            self.assertFalse(owned.client.is_closed)
+        self.assertTrue(owned.client.is_closed)
 
     async def test_get_items_batches_packages_and_reads_the_signed_in_response(self) -> None:
         self.api.auth_data.gsf_id = "fedcba9876543210"
